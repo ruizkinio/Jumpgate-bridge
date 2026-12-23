@@ -259,10 +259,15 @@ test("approval callback fires without secrets before the account collection requ
 test("production client has no collection-set, logout, persistence, or logging path", () => {
   const source = fs.readFileSync(path.join(__dirname, "..", "public", "stremio-account-client.js"), "utf8");
   assert.doesNotMatch(source, /AddonCollectionSet|addonCollectionSet|setAddonCollection/i);
+  assert.doesNotMatch(source, /setProfileAddons|saveUser|deleteUser|authenticateProfile/i);
   assert.doesNotMatch(source, /\/api\/logout|type:\s*"Logout"/i);
   assert.doesNotMatch(source, /localStorage|sessionStorage|indexedDB|document\.cookie|console\s*\./);
   assert.equal((source.match(/type:\s*"AddonCollectionGet"/g) || []).length, 1);
   assert.equal((source.match(/\/api\/addonCollectionGet/g) || []).length, 1);
+  assert.equal((source.match(/type:\s*"GetUser"/g) || []).length, 1);
+  assert.equal((source.match(/\/api\/getUser/g) || []).length, 1);
+  assert.equal((source.match(/type:\s*"GetProfilesAddons"/g) || []).length, 1);
+  assert.equal((source.match(/\/api\/premiumPrefs\/getProfilesAddons/g) || []).length, 1);
 });
 
 test("default link deadline is four minutes and five minutes is rejected", async () => {
@@ -477,4 +482,370 @@ test("browser global loads without touching browser storage or console", () => {
   vm.runInContext(source, context);
   assert.equal(typeof context.JumpgateStremioAccount.createStremioAccountClient, "function");
   assert.equal(context.JumpgateStremioAccount.setAddonCollection, undefined);
+});
+
+test("includeProfiles reads master and sub-profile addons, deduplicates, and strips user PII", async () => {
+  const masterAddon = validDescriptor({
+    manifest: { ...validDescriptor().manifest, id: "master.provider", name: "Master Provider" },
+    transportUrl: "https://master.example/manifest.json",
+  });
+  const partnerAddon = validDescriptor({
+    manifest: { ...validDescriptor().manifest, id: "partner.provider", name: "Partner Provider" },
+    transportUrl: "https://partner.example/manifest.json",
+  });
+  const partnerDuplicate = validDescriptor({
+    manifest: { ...validDescriptor().manifest, id: "partner.provider.dup", name: "Partner Duplicate" },
+    transportUrl: "https://partner.example/manifest.json",
+  });
+  const kidsAddon = validDescriptor({
+    manifest: { ...validDescriptor().manifest, id: "kids.provider", name: "Kids Provider" },
+    transportUrl: "https://kids.example/manifest.json",
+  });
+
+  const fetch = exactFetch([
+    {
+      url: LINK_ORIGIN + "/api/v2/create?type=Create",
+      signal: "internal",
+      options: { method: "GET" },
+      reply: linkResult(),
+    },
+    {
+      url: LINK_ORIGIN + "/api/v2/read?type=Read&code=ABCD",
+      signal: "internal",
+      options: { method: "GET" },
+      reply: { result: { authKey: "master-ephemeral-key" } },
+    },
+    {
+      url: ACCOUNT_ORIGIN + "/api/addonCollectionGet",
+      signal: "internal",
+      options: postOptions(
+        JSON.stringify({ type: "AddonCollectionGet", authKey: "master-ephemeral-key", update: true })
+      ),
+      reply: {
+        result: {
+          addons: [masterAddon],
+          lastModified: "2026-12-22T10:00:00Z",
+        },
+      },
+    },
+    {
+      url: ACCOUNT_ORIGIN + "/api/getUser",
+      signal: "internal",
+      options: postOptions(
+        JSON.stringify({ type: "GetUser", authKey: "master-ephemeral-key" })
+      ),
+      reply: {
+        result: {
+          _id: "user_master_1",
+          email: "private@example.com",
+          trakt: { access_token: "must-not-leak" },
+          fb_id: "fb-secret",
+          parent_id: null,
+          premiumPrefs: {
+            userProfiles: {
+              user_master_1: {
+                name: "Living\u0000 Room",
+                canManageAddons: true,
+                gravatar: "https://gravatar.example/private",
+              },
+              sub_partner: {
+                name: "Partner",
+                canManageAddons: false,
+                hasPin: true,
+              },
+              sub_kids: {
+                name: "Kids",
+                canManageAddons: true,
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      url: ACCOUNT_ORIGIN + "/api/premiumPrefs/getProfilesAddons",
+      signal: "internal",
+      options: postOptions(
+        JSON.stringify({ type: "GetProfilesAddons", authKey: "master-ephemeral-key" })
+      ),
+      reply: {
+        result: {
+          profiles: {
+            user_master_1: { addons: [kidsAddon] },
+            sub_partner: { addons: [partnerAddon, partnerDuplicate] },
+            sub_kids: { addons: [kidsAddon] },
+            sub_malformed: { addons: [{ manifest: null, transportUrl: "https://bad.example/m.json" }] },
+          },
+        },
+      },
+    },
+  ]);
+
+  const session = await createStremioAccountClient({ fetch }).createLinkSession();
+  const result = await session.readAddonCollection({ includeProfiles: true });
+
+  assert.deepEqual(result.addons, [masterAddon]);
+  assert.equal(result.lastModified, "2026-12-22T10:00:00Z");
+  assert.equal(result.profiles.length, 3);
+  assert.deepEqual(result.profiles[0], {
+    id: "user_master_1",
+    name: "Living Room",
+    isMaster: true,
+    canManageAddons: true,
+    addons: [masterAddon],
+    lastModified: "2026-12-22T10:00:00Z",
+  });
+  assert.deepEqual(result.profiles[1], {
+    id: "sub_kids",
+    name: "Kids",
+    isMaster: false,
+    canManageAddons: true,
+    addons: [kidsAddon],
+    lastModified: null,
+  });
+  assert.deepEqual(result.profiles[2], {
+    id: "sub_partner",
+    name: "Partner",
+    isMaster: false,
+    canManageAddons: false,
+    addons: [partnerAddon],
+    lastModified: null,
+  });
+
+  const serialized = JSON.stringify(result);
+  assert.equal(serialized.includes("master-ephemeral-key"), false);
+  assert.equal(serialized.includes("private@example.com"), false);
+  assert.equal(serialized.includes("must-not-leak"), false);
+  assert.equal(serialized.includes("fb-secret"), false);
+  assert.equal(serialized.includes("gravatar"), false);
+  fetch.assertDone();
+});
+
+test("includeProfiles degrades cleanly to master-only when profile endpoints fail or return empty", async (t) => {
+  const masterAddon = validDescriptor();
+
+  await t.test("both getUser and getProfilesAddons fail", async () => {
+    const fetch = exactFetch([
+      {
+        url: LINK_ORIGIN + "/api/v2/create?type=Create",
+        signal: "internal",
+        options: { method: "GET" },
+        reply: linkResult(),
+      },
+      {
+        url: LINK_ORIGIN + "/api/v2/read?type=Read&code=ABCD",
+        signal: "internal",
+        options: { method: "GET" },
+        reply: { result: { authKey: "account-secret" } },
+      },
+      {
+        url: ACCOUNT_ORIGIN + "/api/addonCollectionGet",
+        signal: "internal",
+        options: postOptions(
+          JSON.stringify({ type: "AddonCollectionGet", authKey: "account-secret", update: true })
+        ),
+        reply: { result: { addons: [masterAddon], lastModified: "2026-12-22T10:00:00Z" } },
+      },
+      {
+        url: ACCOUNT_ORIGIN + "/api/getUser",
+        signal: "internal",
+        options: postOptions(JSON.stringify({ type: "GetUser", authKey: "account-secret" })),
+        reply: { error: { code: 500, message: "Server error" } },
+        responseOptions: { ok: false, status: 500 },
+      },
+      {
+        url: ACCOUNT_ORIGIN + "/api/premiumPrefs/getProfilesAddons",
+        signal: "internal",
+        options: postOptions(
+          JSON.stringify({ type: "GetProfilesAddons", authKey: "account-secret" })
+        ),
+        reply: { error: { code: 404, message: "Not supported" } },
+        responseOptions: { ok: false, status: 404 },
+      },
+    ]);
+
+    const session = await createStremioAccountClient({ fetch }).createLinkSession();
+    const result = await session.readAddonCollection({ includeProfiles: true });
+    assert.equal(result.profiles.length, 1);
+    assert.equal(result.profiles[0].isMaster, true);
+    assert.equal(result.profiles[0].name, "Main profile");
+    assert.deepEqual(result.profiles[0].addons, [masterAddon]);
+    fetch.assertDone();
+  });
+
+  await t.test("getUser fails while getProfilesAddons succeeds with unnamed sub-profiles", async () => {
+    const subAddon = validDescriptor({
+      manifest: { ...validDescriptor().manifest, id: "sub.provider" },
+      transportUrl: "https://sub.example/manifest.json",
+    });
+    const fetch = exactFetch([
+      {
+        url: LINK_ORIGIN + "/api/v2/create?type=Create",
+        signal: "internal",
+        options: { method: "GET" },
+        reply: linkResult(),
+      },
+      {
+        url: LINK_ORIGIN + "/api/v2/read?type=Read&code=ABCD",
+        signal: "internal",
+        options: { method: "GET" },
+        reply: { result: { authKey: "account-secret" } },
+      },
+      {
+        url: ACCOUNT_ORIGIN + "/api/addonCollectionGet",
+        signal: "internal",
+        options: postOptions(
+          JSON.stringify({ type: "AddonCollectionGet", authKey: "account-secret", update: true })
+        ),
+        reply: { result: { addons: [masterAddon], lastModified: "2026-12-22T10:00:00Z" } },
+      },
+      {
+        url: ACCOUNT_ORIGIN + "/api/getUser",
+        signal: "internal",
+        options: postOptions(JSON.stringify({ type: "GetUser", authKey: "account-secret" })),
+        reply: { error: { code: 1, message: "Unavailable" } },
+      },
+      {
+        url: ACCOUNT_ORIGIN + "/api/premiumPrefs/getProfilesAddons",
+        signal: "internal",
+        options: postOptions(
+          JSON.stringify({ type: "GetProfilesAddons", authKey: "account-secret" })
+        ),
+        reply: { result: { profiles: { sub_1: { addons: [subAddon] } } } },
+      },
+    ]);
+
+    const session = await createStremioAccountClient({ fetch }).createLinkSession();
+    const result = await session.readAddonCollection({ includeProfiles: true });
+    assert.equal(result.profiles.length, 2);
+    assert.equal(result.profiles[0].name, "Main profile");
+    assert.equal(result.profiles[1].id, "sub_1");
+    assert.equal(result.profiles[1].name, "Stremio Profile 2");
+    assert.equal(result.profiles[1].canManageAddons, null);
+    assert.deepEqual(result.profiles[1].addons, [subAddon]);
+    fetch.assertDone();
+  });
+
+  await t.test("sub-profile auth from getUser skips master-only getProfilesAddons", async () => {
+    const fetch = exactFetch([
+      {
+        url: LINK_ORIGIN + "/api/v2/create?type=Create",
+        signal: "internal",
+        options: { method: "GET" },
+        reply: linkResult(),
+      },
+      {
+        url: LINK_ORIGIN + "/api/v2/read?type=Read&code=ABCD",
+        signal: "internal",
+        options: { method: "GET" },
+        reply: { result: { authKey: "sub-key" } },
+      },
+      {
+        url: ACCOUNT_ORIGIN + "/api/addonCollectionGet",
+        signal: "internal",
+        options: postOptions(
+          JSON.stringify({ type: "AddonCollectionGet", authKey: "sub-key", update: true })
+        ),
+        reply: { result: { addons: [masterAddon], lastModified: "2026-12-22T10:00:00Z" } },
+      },
+      {
+        url: ACCOUNT_ORIGIN + "/api/getUser",
+        signal: "internal",
+        options: postOptions(JSON.stringify({ type: "GetUser", authKey: "sub-key" })),
+        reply: { result: { _id: "sub_9", parent_id: "master_1" } },
+      },
+    ]);
+
+    const session = await createStremioAccountClient({ fetch }).createLinkSession();
+    const result = await session.readAddonCollection({ includeProfiles: true });
+    assert.equal(result.profiles.length, 1);
+    assert.equal(result.profiles[0].id, "sub_9");
+    fetch.assertDone();
+  });
+});
+
+test("includeProfiles propagates caller abort during profile discovery without falling back", async (t) => {
+  const masterAddon = validDescriptor();
+
+  for (const stage of ["getUser", "getProfilesAddons"]) {
+    await t.test(`abort during ${stage}`, async () => {
+      const caller = new AbortController();
+      const steps = [
+        {
+          url: LINK_ORIGIN + "/api/v2/create?type=Create",
+          signal: "internal",
+          options: { method: "GET" },
+          reply: linkResult(),
+        },
+        {
+          url: LINK_ORIGIN + "/api/v2/read?type=Read&code=ABCD",
+          signal: "internal",
+          options: { method: "GET" },
+          reply: { result: { authKey: "account-secret" } },
+        },
+        {
+          url: ACCOUNT_ORIGIN + "/api/addonCollectionGet",
+          signal: "internal",
+          options: postOptions(
+            JSON.stringify({ type: "AddonCollectionGet", authKey: "account-secret", update: true })
+          ),
+          reply: { result: { addons: [masterAddon], lastModified: "2026-12-22T10:00:00Z" } },
+        },
+      ];
+      if (stage === "getUser") {
+        steps.push({
+          url: ACCOUNT_ORIGIN + "/api/getUser",
+          signal: "internal",
+          options: postOptions(JSON.stringify({ type: "GetUser", authKey: "account-secret" })),
+          async handle({ signal }) {
+            setImmediate(() => caller.abort());
+            return waitForAbort(signal);
+          },
+        });
+      } else {
+        steps.push(
+          {
+            url: ACCOUNT_ORIGIN + "/api/getUser",
+            signal: "internal",
+            options: postOptions(JSON.stringify({ type: "GetUser", authKey: "account-secret" })),
+            reply: { result: { _id: "master_1", parent_id: null } },
+          },
+          {
+            url: ACCOUNT_ORIGIN + "/api/premiumPrefs/getProfilesAddons",
+            signal: "internal",
+            options: postOptions(
+              JSON.stringify({ type: "GetProfilesAddons", authKey: "account-secret" })
+            ),
+            async handle({ signal }) {
+              setImmediate(() => caller.abort());
+              return waitForAbort(signal);
+            },
+          }
+        );
+      }
+      const fetch = exactFetch(steps);
+      const session = await createStremioAccountClient({ fetch }).createLinkSession({
+        signal: caller.signal,
+      });
+      await assert.rejects(
+        () => session.readAddonCollection({ includeProfiles: true }),
+        rejectsWithCode("aborted")
+      );
+      fetch.assertDone();
+    });
+  }
+});
+
+test("includeProfiles rejects non-boolean options before consuming session", async () => {
+  const fetch = exactFetch([
+    {
+      url: LINK_ORIGIN + "/api/v2/create?type=Create",
+      signal: "internal",
+      options: { method: "GET" },
+      reply: linkResult(),
+    },
+  ]);
+  const session = await createStremioAccountClient({ fetch }).createLinkSession();
+  await assert.rejects(() => session.readAddonCollection({ includeProfiles: "yes" }), TypeError);
+  fetch.assertDone();
 });

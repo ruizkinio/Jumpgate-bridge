@@ -508,6 +508,54 @@
     return candidates;
   }
 
+  function normalizeStremioProfileChoices(collection) {
+    if (!isRecord(collection) || !Array.isArray(collection.addons)) {
+      throw new TypeError("Stremio collection is invalid");
+    }
+    if (Array.isArray(collection.profiles) && collection.profiles.length > 0) {
+      const normalized = [];
+      for (let index = 0; index < collection.profiles.length; index += 1) {
+        const entry = collection.profiles[index];
+        if (!isRecord(entry) || !Array.isArray(entry.addons)) continue;
+        const isMaster = entry.isMaster === true;
+        const name = boundedDisplayText(
+          entry.name,
+          isMaster ? "Main profile" : "Stremio Profile " + String(index + 1),
+          128
+        );
+        const canManageAddons =
+          isMaster
+            ? true
+            : typeof entry.canManageAddons === "boolean"
+            ? entry.canManageAddons
+            : null;
+        const candidates = gatewayCandidates(entry.addons);
+        normalized.push({
+          id: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim().slice(0, 128) : "profile-" + String(index),
+          name,
+          isMaster,
+          canManageAddons,
+          addons: entry.addons,
+          lastModified: typeof entry.lastModified === "string" ? entry.lastModified : null,
+          candidateCount: candidates.length,
+        });
+      }
+      if (normalized.length > 0) return normalized;
+    }
+    const candidates = gatewayCandidates(collection.addons);
+    return [
+      {
+        id: "master",
+        name: "Main profile",
+        isMaster: true,
+        canManageAddons: true,
+        addons: collection.addons,
+        lastModified: typeof collection.lastModified === "string" ? collection.lastModified : null,
+        candidateCount: candidates.length,
+      },
+    ];
+  }
+
   function parseManualCollection(value) {
     if (typeof value !== "string" || !value.trim()) throw new TypeError("Paste descriptor JSON first");
     let parsed;
@@ -1092,9 +1140,11 @@
       pairExpiryAnnounced = false;
       byId("pairCode").value = "";
       byId("pairTimer").textContent = "";
+      byId("stremioProfileList").replaceChildren();
       byId("providerList").replaceChildren();
       renderManagedDevices([]);
       clearApprovalMaterial(operation);
+      setHidden(byId("stremioProfilePicker"), true);
       setHidden(byId("providerPreview"), true);
       setHidden(byId("cancelStremioBtn"), true);
       setHidden(byId("profileManagement"), true);
@@ -1120,6 +1170,7 @@
         owner,
         authority,
         controller: new AbortController(),
+        profileDecision: null,
         decision: null,
         finalStatus: null,
         timer: null,
@@ -1145,8 +1196,15 @@
     }
 
     function cancelProviderDecision(operation, reason) {
-      if (!operation || !operation.owner.isOwner() || !operation.decision) return false;
-      return operation.decision.cancel(reason || "Provider selection canceled");
+      if (!operation || !operation.owner.isOwner()) return false;
+      let canceled = false;
+      if (operation.profileDecision) {
+        canceled = operation.profileDecision.cancel(reason || "Stremio profile selection canceled") || canceled;
+      }
+      if (operation.decision) {
+        canceled = operation.decision.cancel(reason || "Provider selection canceled") || canceled;
+      }
+      return canceled;
     }
 
     function cancelProviderOperation(operation, reason) {
@@ -1177,13 +1235,16 @@
 
     function clearProviderAuthorityUi(operation) {
       clearApprovalMaterial(operation);
+      byId("stremioProfileList").replaceChildren();
       byId("providerList").replaceChildren();
+      setHidden(byId("stremioProfilePicker"), true);
       setHidden(byId("providerPreview"), true);
       setHidden(byId("cancelStremioBtn"), true);
     }
 
     function finishProviderOperation(operation) {
       if (!operation || !operation.owner.isOwner()) return false;
+      if (operation.profileDecision) operation.profileDecision.cancel("Provider operation ended");
       if (operation.decision) operation.decision.cancel("Provider operation ended");
       clearProviderAuthorityUi(operation);
       operation.owner.release();
@@ -1514,9 +1575,11 @@
       byId("subtitlesEnabled").checked = false;
       byId("meta").textContent = "";
       byId("pairTimer").textContent = "";
+      byId("stremioProfileList").replaceChildren();
       byId("providerList").replaceChildren();
       renderManagedDevices([]);
       clearApprovalMaterial(activeProviderOperation);
+      setHidden(byId("stremioProfilePicker"), true);
       setHidden(byId("providerPreview"), true);
       setHidden(byId("profileManagement"), true);
       setHidden(byId("result"), true);
@@ -1801,6 +1864,116 @@
       byId("stremioTimer").textContent = localApprovalDeadlineMessage(expiresAt);
     }
 
+    function selectedStremioProfileDecision(profiles, operation) {
+      requireCurrentProviderOperation(operation);
+      const signal = operation.controller.signal;
+      const list = byId("stremioProfileList");
+      list.replaceChildren();
+      const firstUsableIndex = profiles.findIndex((profile) => profile.candidateCount > 0);
+      const defaultIndex = firstUsableIndex >= 0 ? firstUsableIndex : 0;
+      const groupName = "stremioProfile-" + operation.owner.id;
+
+      profiles.forEach((profile, index) => {
+        const label = document.createElement("label");
+        label.className = "provider stremio-profile-option";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = groupName;
+        radio.id = "stremioProfileOption-" + operation.owner.id + "-" + index;
+        label.htmlFor = radio.id;
+        radio.checked = index === defaultIndex;
+        radio.dataset.stremioProfileIndex = String(index);
+        const content = document.createElement("span");
+        const title = document.createElement("strong");
+        title.textContent = profile.name;
+        content.appendChild(title);
+        const signals = document.createElement("span");
+        signals.className = "provider-signals";
+        const badges = [
+          profile.isMaster ? "main profile" : "sub-profile",
+          profile.candidateCount === 1
+            ? "1 provider"
+            : profile.candidateCount > 1
+            ? profile.candidateCount + " providers"
+            : "no stream or subtitle providers",
+        ];
+        if (profile.canManageAddons === false) {
+          badges.push("addons locked by main profile");
+        }
+        for (const badgeText of badges) {
+          const badge = document.createElement("span");
+          badge.className = "provider-signal";
+          badge.textContent = badgeText;
+          signals.appendChild(badge);
+        }
+        content.appendChild(signals);
+        label.append(radio, content);
+        list.appendChild(label);
+      });
+
+      setHidden(byId("stremioProfilePicker"), false);
+      setStatus(
+        "Multiple Stremio profiles were found. Choose which Stremio profile's providers to import into this paired Jumpgate profile.",
+        false
+      );
+
+      return new Promise((resolve, reject) => {
+        let decision;
+        const settlement = createOneShotSettlement(resolve, reject, () => {
+          signal.removeEventListener("abort", onAbort);
+          if (operation.profileDecision === decision) operation.profileDecision = null;
+          if (operation.owner.isOwner()) {
+            list.replaceChildren();
+            setHidden(byId("stremioProfilePicker"), true);
+          }
+        });
+        const onAbort = () => decision.cancel("Stremio profile selection canceled");
+        decision = {
+          cancel(reason) {
+            return settlement.reject(codedError("aborted", reason || "Stremio profile selection canceled"));
+          },
+          confirm() {
+            let chosenIndex = -1;
+            for (const radio of list.querySelectorAll("input[data-stremio-profile-index]")) {
+              if (radio.checked === true) {
+                const parsed = Number(radio.dataset.stremioProfileIndex);
+                if (Number.isSafeInteger(parsed) && parsed >= 0 && parsed < profiles.length) {
+                  chosenIndex = parsed;
+                  break;
+                }
+              }
+            }
+            if (chosenIndex < 0) {
+              setStatus("Select a Stremio profile before continuing.", true);
+              return;
+            }
+            const chosen = profiles[chosenIndex];
+            const candidates = gatewayCandidates(chosen.addons);
+            if (!candidates.length) {
+              setStatus(
+                "No stream or subtitle providers were found in " +
+                  chosen.name +
+                  ". Choose another Stremio profile or cancel.",
+                true
+              );
+              return;
+            }
+            settlement.resolve({
+              profile: chosen,
+              candidates,
+              sourceCollection: {
+                addons: chosen.addons,
+                lastModified: chosen.lastModified,
+              },
+            });
+          },
+        };
+        operation.profileDecision = decision;
+        signal.addEventListener("abort", onAbort, { once: true });
+        if (signal.aborted) onAbort();
+      });
+    }
+
     function selectedProviderDecision(previews, descriptors, sourceCollection, operation) {
       requireCurrentProviderOperation(operation);
       const signal = operation.controller.signal;
@@ -1996,29 +2169,61 @@
         renderLinkTimer(session.expiresAt);
         operation.timer = setInterval(() => renderLinkTimer(session.expiresAt), 1000);
         setStatus(
-          "Approve using the Stremio profile you want to configure. This read-only scan applies only to the profile active during approval.",
+          "Approve with your Stremio account. If your account has multiple Stremio profiles, you will be able to pick which profile to import.",
           false
         );
 
         const collection = await session.readAddonCollection({
+          includeProfiles: true,
           onApproved() {
             if (!providerOperationIsCurrent(operation)) return;
             clearApprovalMaterial(operation);
-            setStatus("Approval received. Reading the active profile's addon collection once in this browser...", false);
+            setStatus("Approval received. Reading your Stremio account's addon collections once in this browser...", false);
           },
         });
         requireCurrentProviderOperation(operation);
-        setStatus("The active profile's addon collection was read once in this browser.", false);
-        const candidates = gatewayCandidates(collection.addons);
-        if (!candidates.length) throw new Error("No stream or subtitle providers were found");
-        const decision = await previewProviders(candidates, collection, operation);
+        const profileChoices = normalizeStremioProfileChoices(collection);
+        let selectedProfileName = "";
+        let selectedProfileLocked = false;
+        let candidates;
+        let sourceCollection;
+        if (profileChoices.length > 1) {
+          const picked = await selectedStremioProfileDecision(profileChoices, operation);
+          requireCurrentProviderOperation(operation);
+          selectedProfileName = picked.profile.name;
+          selectedProfileLocked = picked.profile.canManageAddons === false;
+          candidates = picked.candidates;
+          sourceCollection = picked.sourceCollection;
+        } else {
+          const onlyProfile = profileChoices[0];
+          sourceCollection = onlyProfile
+            ? { addons: onlyProfile.addons, lastModified: onlyProfile.lastModified }
+            : collection;
+          candidates = gatewayCandidates(sourceCollection.addons);
+          if (!candidates.length) throw new Error("No stream or subtitle providers were found");
+        }
+        setStatus(
+          selectedProfileName
+            ? "Loaded providers from Stremio profile " + selectedProfileName + " in this browser."
+            : "The Stremio addon collection was read once in this browser.",
+          false
+        );
+        const decision = await previewProviders(candidates, sourceCollection, operation);
         setStatus("Backing up the source descriptors and importing the confirmed providers into Jumpgate...", false);
         const completed = await persistSelection(decision, operation);
         requireCurrentProviderOperation(operation);
+        const installScopeNote = selectedProfileName
+          ? " Install this private link only on Stremio profile " +
+            selectedProfileName +
+            " (never tick 'Apply for all profiles')." +
+            (selectedProfileLocked
+              ? " Because this sub-profile's addons are locked, enable addon management or install its HTTPS manifest URL from the main profile's Manage Profiles screen."
+              : "")
+          : " Keep the matching Stremio profile active, then open Stremio or copy either private install link below (never tick 'Apply for all profiles').";
         setFinalOperationStatus(
           operation,
           "Imported " + completed.count + " provider" + (completed.count === 1 ? "" : "s") +
-            " into Jumpgate. Keep the same Stremio profile active, then open Stremio or copy either private install link below.",
+            " into Jumpgate." + installScopeNote,
           false
         );
       } catch (error) {
@@ -2080,6 +2285,16 @@
     byId("pairBtn").addEventListener("click", () => void pairJumpgate());
     byId("connectStremioBtn").addEventListener("click", () => void connectStremio());
     byId("cancelStremioBtn").addEventListener("click", cancelStremio);
+    byId("confirmStremioProfileBtn").addEventListener("click", () => {
+      if (activeProviderOperation && activeProviderOperation.profileDecision) {
+        activeProviderOperation.profileDecision.confirm();
+      }
+    });
+    byId("cancelStremioProfileBtn").addEventListener("click", () => {
+      if (activeProviderOperation) {
+        cancelProviderOperation(activeProviderOperation, "Stremio profile selection canceled");
+      }
+    });
     byId("confirmProvidersBtn").addEventListener("click", () => {
       if (activeProviderOperation && activeProviderOperation.decision) {
         activeProviderOperation.decision.confirm();
@@ -2144,6 +2359,7 @@
     gatewayCandidates,
     localApprovalDeadlineMessage,
     mount,
+    normalizeStremioProfileChoices,
     parseManagedDevicesResponse,
     parseManualCollection,
     pairingActivationPayload,

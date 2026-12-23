@@ -22,16 +22,18 @@ optionally connect Trakt.
 
 1. Open `/configure` and generate or unlock a Bridge profile.
 2. Pair Jumpgate with the short-lived code shown by Kodi.
-3. Import the providers from the active Stremio profile.
-4. Install the generated private addon URL in Stremio.
+3. Read your Stremio account in the browser, choose the target Stremio profile if
+   multiple profiles exist, and import its selected providers.
+4. Install the generated private addon URL on that matching Stremio profile only (never
+   tick **Apply for all profiles**).
 5. Stremio requests record bounded source context; the authenticated Jumpgate device
    claims that context when playback begins.
 
 The root manifest is setup-only. Unpaired `/identify` and `/resume` requests fail
 closed instead of sharing a global playback identity.
 
-Current release validation targets official Stremio Android Mobile `2.3.2` and Android
-TV `1.10.4`. Android Mobile `2.1.5` is unsupported because its retained player state can
+Current release validation targets official Stremio Android Mobile `2.7.1` and Android
+TV `1.14.1`. Android Mobile `2.1.5` is unsupported because its retained player state can
 hang when the same cached stream is selected after returning from an external player.
 Future Stremio releases require the external-player lifecycle gate in the coordinated
 Jumpgate device UAT before they become a release baseline.

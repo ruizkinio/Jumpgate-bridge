@@ -41,7 +41,7 @@
         </li>
         <li id="stepProviders" class="locked">
           <span class="step-index">03</span>
-          <span class="step-copy"><strong>Providers</strong><small>Read the active Stremio profile</small></span>
+          <span class="step-copy"><strong>Providers</strong><small>Read a Stremio profile</small></span>
         </li>
         <li id="stepInstall" class="locked">
           <span class="step-index">04</span>
@@ -153,10 +153,10 @@
               <span class="stage-number">03</span>
               <div><p class="section-kicker">Read-only account link</p><h3 id="stremioHeading">Choose Stremio providers</h3></div>
             </div>
-            <p class="stage-description">Jumpgate reads the addon collection once from the profile active during approval. It never receives the approval credential and does not change your Stremio addons.</p>
-            <div class="profile-note" role="note">Approve with the profile you want to configure, then keep that same profile active for installation.</div>
+            <p class="stage-description">Jumpgate reads your Stremio account once in this browser after approval. If your account uses multiple Stremio profiles, you can pick which profile's providers to import. Bridge never receives the approval credential and does not change your Stremio addons.</p>
+            <div class="profile-note" role="note">Approve with your Stremio account, then choose the Stremio profile for this Jumpgate profile if prompted. Keep that matching Stremio profile active when installing the private addon below.</div>
             <div class="actions">
-              <button id="connectStremioBtn" class="a" type="button" disabled>Read active Stremio profile</button>
+              <button id="connectStremioBtn" class="a" type="button" disabled>Read Stremio account</button>
               <button id="cancelStremioBtn" class="b hidden" type="button">Cancel</button>
             </div>
 
@@ -172,6 +172,18 @@
             </div>
 
             <div id="stremioStatus" class="status-line" role="status" aria-live="polite" aria-atomic="true"></div>
+            <div id="stremioProfilePicker" class="stremio-profile-picker hidden" aria-labelledby="stremioProfileHeading">
+              <div class="subsection-heading">
+                <div><p class="section-kicker">Stremio profiles</p><h4 id="stremioProfileHeading">Choose a Stremio profile</h4></div>
+                <span>1 profile per Jumpgate profile</span>
+              </div>
+              <p class="small">Select the Stremio profile whose stream and subtitle providers belong to this paired Jumpgate profile. Pair a separate Jumpgate profile for each Stremio profile you want isolated.</p>
+              <div id="stremioProfileList" class="stremio-profile-list" role="radiogroup" aria-labelledby="stremioProfileHeading"></div>
+              <div class="actions">
+                <button id="confirmStremioProfileBtn" class="a" type="button">Use selected Stremio profile</button>
+                <button id="cancelStremioProfileBtn" class="b" type="button">Cancel</button>
+              </div>
+            </div>
             <div id="providerPreview" class="provider-preview hidden" aria-labelledby="providerHeading">
               <div class="subsection-heading">
                 <div><p class="section-kicker">Gateway selection</p><h4 id="providerHeading">Providers available to Jumpgate</h4></div>
@@ -203,14 +215,14 @@
               <span class="stage-number">04</span>
               <div><p class="section-kicker">Final handoff</p><h3 id="installStageHeading">Install in Stremio</h3></div>
             </div>
-            <p id="installPrivacy" class="stage-description" role="note">Keep the Stremio profile used for approval active. These private install links are revealed only after provider import; do not share them or apply them across profiles.</p>
+            <p id="installPrivacy" class="stage-description" role="note">Keep the matching Stremio profile active for installation. These private install links are revealed only after provider import; do not share them, apply them across profiles, or tick "Apply for all profiles" in Stremio.</p>
             <div id="installPlaybackGuidance" class="profile-note player-setup-note" role="note">
               <strong class="player-setup-title">Before playback</strong>
-              <p class="player-version-note"><span>Supported versions</span> Stremio Android Mobile <strong>2.3.2</strong> or Android TV <strong>1.10.4</strong>. Mobile 2.1.5 has a known replay bug.</p>
+              <p class="player-version-note"><span>Supported versions</span> Stremio Android Mobile <strong>2.7.1</strong> or Android TV <strong>1.14.1</strong>. Mobile 2.1.5 has a known replay bug.</p>
               <ol class="player-setup-list">
-                <li>Install the generated Jumpgate addon in Stremio. Keep its private install link to yourself.</li>
-                <li>In Stremio, set <strong>Settings &gt; Playback &gt; Default player</strong> to <strong>External player</strong>.</li>
-                <li>In Stremio, start a Jumpgate source.</li>
+                <li>Install the generated Jumpgate addon in Stremio on the matching profile only. Keep its private install link to yourself, and never tick <strong>Apply for all profiles</strong> when installing from the main profile. If a sub-profile has locked addons, enable addon management or install its private HTTPS manifest URL from the main profile's <strong>Manage Profiles</strong> screen.</li>
+                <li>Inside each Stremio profile you use with Jumpgate, set <strong>Settings &gt; Playback &gt; Default player</strong> to <strong>External player</strong>. When an Android account has multiple profiles, set <strong>Ask for PIN again after</strong> to <strong>Never</strong> from the main profile.</li>
+                <li>In Stremio, start a Jumpgate source. When you switch Stremio profiles, switch to the matching profile in Jumpgate Manager.</li>
                 <li>When Android opens the player chooser, select Jumpgate. Use <strong>Just once</strong> while testing. <strong>Always</strong> can affect matching launches from other apps, and a different stream scheme may ask again.</li>
               </ol>
               <details class="player-setup-help">

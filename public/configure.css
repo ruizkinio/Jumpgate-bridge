@@ -1227,15 +1227,26 @@ a {
   color: var(--danger);
 }
 
+.stremio-profile-picker,
 .provider-preview {
   margin-top: 24px;
   padding-top: 24px;
   border-top: 1px solid var(--line);
 }
 
+.stremio-profile-list,
 .provider-list {
   margin-top: 16px;
   border-top: 1px solid var(--line);
+}
+
+.stremio-profile-option::before {
+  border-radius: 50%;
+}
+
+.stremio-profile-option:has(input:checked)::before {
+  border-color: var(--accent-bright);
+  background: radial-gradient(circle, #e9fbff 0 38%, var(--accent) 44% 100%);
 }
 
 .provider {

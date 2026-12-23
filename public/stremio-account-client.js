@@ -9,8 +9,11 @@
   const LINK_ORIGIN = "https://link.stremio.com";
   const ACCOUNT_ORIGIN = "https://api.strem.io";
   const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+  const MAX_PROFILES_RESPONSE_BYTES = 4 * 1024 * 1024;
+  const MAX_USER_RESPONSE_BYTES = 512 * 1024;
   const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
   const MAX_ADDONS = 256;
+  const MAX_PROFILES = 32;
   const PENDING_LINK_CODE = 101;
   const DEFAULT_REQUEST_TIMEOUT_MS = 30 * 1000;
   const DEFAULT_LINK_LIFETIME_MS = 4 * 60 * 1000;
@@ -466,6 +469,133 @@
     return { addons: result.addons, lastModified: result.lastModified };
   }
 
+  function isProfileId(value) {
+    return (
+      typeof value === "string" &&
+      value.length > 0 &&
+      value.length <= 128 &&
+      value.trim() === value &&
+      !/[\u0000-\u001f\u007f]/.test(value)
+    );
+  }
+
+  function sanitizeProfileName(value, fallback) {
+    if (typeof value !== "string") return fallback;
+    const normalized = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+    return normalized ? normalized.slice(0, 128) : fallback;
+  }
+
+  function deduplicateValidAddons(addons) {
+    if (!Array.isArray(addons) || addons.length > MAX_ADDONS) return null;
+    const seen = new Set();
+    const valid = [];
+    for (const descriptor of addons) {
+      if (!isAddonDescriptor(descriptor)) return null;
+      if (seen.has(descriptor.transportUrl)) continue;
+      seen.add(descriptor.transportUrl);
+      valid.push(descriptor);
+    }
+    return valid;
+  }
+
+  function extractUserProfileMeta(userResult) {
+    if (!isRecord(userResult)) return null;
+    const masterId = isProfileId(userResult._id) ? userResult._id : null;
+    const isSubProfileAuth = isProfileId(userResult.parent_id);
+    const prefs = isRecord(userResult.premiumPrefs)
+      ? userResult.premiumPrefs
+      : isRecord(userResult.premium_prefs)
+      ? userResult.premium_prefs
+      : null;
+    const rawProfiles =
+      prefs && isRecord(prefs.userProfiles)
+        ? prefs.userProfiles
+        : prefs && isRecord(prefs.user_profiles)
+        ? prefs.user_profiles
+        : null;
+    const metadataById = new Map();
+    if (rawProfiles) {
+      const keys = Object.keys(rawProfiles);
+      for (let index = 0; index < keys.length && metadataById.size < MAX_PROFILES; index += 1) {
+        const profileId = keys[index];
+        const entry = rawProfiles[profileId];
+        if (!isProfileId(profileId) || !isRecord(entry)) continue;
+        const canManageAddons =
+          typeof entry.canManageAddons === "boolean"
+            ? entry.canManageAddons
+            : typeof entry.can_manage_addons === "boolean"
+            ? entry.can_manage_addons
+            : null;
+        metadataById.set(profileId, {
+          name: sanitizeProfileName(entry.name, ""),
+          canManageAddons,
+        });
+      }
+    }
+    return { masterId, isSubProfileAuth, metadataById };
+  }
+
+  function extractSubProfilesAddons(profilesResult) {
+    if (!isRecord(profilesResult) || !isRecord(profilesResult.profiles)) return null;
+    const addonsById = new Map();
+    const keys = Object.keys(profilesResult.profiles);
+    for (let index = 0; index < keys.length && addonsById.size < MAX_PROFILES; index += 1) {
+      const profileId = keys[index];
+      const entry = profilesResult.profiles[profileId];
+      if (!isProfileId(profileId) || !isRecord(entry) || !Array.isArray(entry.addons)) continue;
+      const validAddons = deduplicateValidAddons(entry.addons);
+      if (validAddons === null) continue;
+      addonsById.set(profileId, validAddons);
+    }
+    return addonsById;
+  }
+
+  function buildProfileCollections(masterCollection, userMeta, subProfileAddons) {
+    const masterId = (userMeta && userMeta.masterId) || "master";
+    const masterMeta = (userMeta && userMeta.metadataById.get(masterId)) || null;
+    const masterProfile = {
+      id: masterId,
+      name: (masterMeta && masterMeta.name) || "Main profile",
+      isMaster: true,
+      canManageAddons: true,
+      addons: masterCollection.addons,
+      lastModified: masterCollection.lastModified,
+    };
+
+    const subProfiles = [];
+    if (subProfileAddons instanceof Map) {
+      for (const [profileId, addons] of subProfileAddons.entries()) {
+        if (profileId === masterId) continue;
+        if (subProfiles.length >= MAX_PROFILES - 1) break;
+        const meta = (userMeta && userMeta.metadataById.get(profileId)) || null;
+        subProfiles.push({
+          id: profileId,
+          name: (meta && meta.name) || "",
+          isMaster: false,
+          canManageAddons: meta ? meta.canManageAddons : null,
+          addons,
+          lastModified: null,
+        });
+      }
+    }
+
+    subProfiles.sort(function (left, right) {
+      const leftKey = (left.name || left.id).toLowerCase();
+      const rightKey = (right.name || right.id).toLowerCase();
+      if (leftKey < rightKey) return -1;
+      if (leftKey > rightKey) return 1;
+      return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+    });
+
+    for (let index = 0; index < subProfiles.length; index += 1) {
+      if (!subProfiles[index].name) {
+        subProfiles[index].name = "Stremio Profile " + String(index + 2);
+      }
+    }
+
+    return [masterProfile, ...subProfiles];
+  }
+
   function createStremioAccountClient(options) {
     const settings = options || {};
     const fetchImpl = settings.fetch === undefined ? (typeof fetch === "function" ? fetch : null) : settings.fetch;
@@ -665,9 +795,18 @@
           if (onApproved !== undefined && typeof onApproved !== "function") {
             throw new TypeError("onApproved must be a function");
           }
+          const includeProfiles = options.includeProfiles === true;
+          if (
+            options.includeProfiles !== undefined &&
+            typeof options.includeProfiles !== "boolean"
+          ) {
+            throw new TypeError("includeProfiles must be a boolean");
+          }
           consumed = true;
           let authKey = null;
           let collectionBody = null;
+          let userBody = null;
+          let profilesBody = null;
 
           try {
             while (true) {
@@ -723,9 +862,81 @@
               signal,
               requestTimeoutError
             );
-            return validateAddonCollection(collection);
+            const masterCollection = validateAddonCollection(collection);
+            if (!includeProfiles) return masterCollection;
+
+            let userMeta = null;
+            try {
+              userBody = serializeJson({ type: "GetUser", authKey }, MAX_REQUEST_BYTES);
+              const userResult = await requestWithTimeout(
+                ACCOUNT_ORIGIN + "/api/getUser",
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: userBody,
+                },
+                MAX_USER_RESPONSE_BYTES,
+                requestTimeoutMs,
+                signal,
+                requestTimeoutError
+              );
+              userMeta = extractUserProfileMeta(userResult);
+            } catch (error) {
+              if (
+                (signal && signal.aborted) ||
+                isAbortError(error) ||
+                (error instanceof StremioAccountError && error.code === "aborted")
+              ) {
+                throw abortedError();
+              }
+              userMeta = null;
+            } finally {
+              userBody = null;
+            }
+
+            let subProfileAddons = null;
+            if (!(userMeta && userMeta.isSubProfileAuth)) {
+              try {
+                profilesBody = serializeJson(
+                  { type: "GetProfilesAddons", authKey },
+                  MAX_REQUEST_BYTES
+                );
+                const profilesResult = await requestWithTimeout(
+                  ACCOUNT_ORIGIN + "/api/premiumPrefs/getProfilesAddons",
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: profilesBody,
+                  },
+                  MAX_PROFILES_RESPONSE_BYTES,
+                  requestTimeoutMs,
+                  signal,
+                  requestTimeoutError
+                );
+                subProfileAddons = extractSubProfilesAddons(profilesResult);
+              } catch (error) {
+                if (
+                  (signal && signal.aborted) ||
+                  isAbortError(error) ||
+                  (error instanceof StremioAccountError && error.code === "aborted")
+                ) {
+                  throw abortedError();
+                }
+                subProfileAddons = null;
+              } finally {
+                profilesBody = null;
+              }
+            }
+
+            return {
+              addons: masterCollection.addons,
+              lastModified: masterCollection.lastModified,
+              profiles: buildProfileCollections(masterCollection, userMeta, subProfileAddons),
+            };
           } finally {
             collectionBody = null;
+            userBody = null;
+            profilesBody = null;
             authKey = null;
           }
         },
