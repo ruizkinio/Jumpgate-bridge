@@ -122,6 +122,13 @@ class FakeElement {
       ) {
         matches.push(element);
       }
+      if (
+        selector === "input[data-stremio-profile-index]" &&
+        element.type === "radio" &&
+        Object.hasOwn(element.dataset, "stremioProfileIndex")
+      ) {
+        matches.push(element);
+      }
       for (const child of element.children || []) visit(child);
     };
     for (const child of this.children) visit(child);
@@ -1967,8 +1974,8 @@ test("install stage preserves Android external-player setup guidance", () => {
 
   assert.ok(guidance, "playback guidance container must remain present");
   assert.match(guidance[0], /class="player-version-note"/i);
-  assert.match(guidance[0], /Android Mobile <strong>2\.3\.2<\/strong>/i);
-  assert.match(guidance[0], /Android TV <strong>1\.10\.4<\/strong>/i);
+  assert.match(guidance[0], /Android Mobile <strong>2\.7\.1<\/strong>/i);
+  assert.match(guidance[0], /Android TV <strong>1\.14\.1<\/strong>/i);
   assert.match(guidance[0], /Mobile 2\.1\.5 has a known replay bug/i);
   assert.match(css, /\.player-version-note\s*\{/);
   const instructionList = guidance[0].match(
@@ -1982,8 +1989,13 @@ test("install stage preserves Android external-player setup guidance", () => {
   assert.equal(instructions.length, 4);
   assert.match(instructions[0], /install the generated Jumpgate addon in Stremio/i);
   assert.match(instructions[0], /keep its private install link to yourself/i);
+  assert.match(instructions[0], /never tick Apply for all profiles/i);
+  assert.match(instructions[0], /Manage Profiles/i);
+  assert.match(instructions[1], /Inside each Stremio profile you use with Jumpgate/i);
   assert.match(instructions[1], /Settings > Playback > Default player to External player/i);
+  assert.match(instructions[1], /Ask for PIN again after to Never/i);
   assert.match(instructions[2], /In Stremio, start a Jumpgate source/i);
+  assert.match(instructions[2], /Jumpgate Manager/i);
   assert.match(instructions[3], /Android opens the player chooser, select Jumpgate/i);
   assert.match(guidance[0], /Use <strong>Just once<\/strong> while testing/i);
   assert.match(guidance[0], /<strong>Always<\/strong> can affect matching launches from other apps/i);
@@ -2009,10 +2021,15 @@ test("safe-flow UI is pair-gated, accessible, read-only, and profile-specific", 
   const indexSource = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
 
   assert.doesNotMatch(html, /installViaAccount|auto.?install|logged out|logout|fallback|ten minutes/i);
-  assert.match(html, /profile active during approval/i);
-  assert.match(html, /keep that same profile active/i);
+  assert.doesNotMatch(html, /premium-only/i);
+  assert.match(html, /multiple Stremio profiles/i);
+  assert.match(html, /matching Stremio profile active/i);
   assert.match(html, /private, profile-specific/i);
-  assert.match(html, /do not share them or apply them across profiles/i);
+  assert.match(html, /do not share them, apply them across profiles, or tick "Apply for all profiles"/i);
+  assert.match(html, /id="stremioProfilePicker"[^>]*hidden/);
+  assert.match(html, /id="stremioProfileList"[^>]*role="radiogroup"/);
+  assert.match(html, /id="confirmStremioProfileBtn"/);
+  assert.match(html, /id="cancelStremioProfileBtn"/);
   assert.match(html, /id="connectStremioBtn"[^>]*disabled/);
   assert.match(html, /id="previewManualBtn"[^>]*disabled/);
   assert.match(html, /id="installConfiguredBtn"[^>]*disabled/);
@@ -2092,4 +2109,321 @@ test("safe-flow UI is pair-gated, accessible, read-only, and profile-specific", 
   );
   assert.doesNotMatch(indexSource, /app\.(?:get|post)\("\/auth\/trakt(?:\/start)?"/);
   assert.doesNotMatch(indexSource, /\/v1\/trakt\/token|\/auth\/token/);
+});
+
+test("normalizeStremioProfileChoices supports multi-profile and legacy single-profile collections", () => {
+  const masterAddon = descriptor("master-stream", ["stream"]);
+  const subAddon = descriptor("sub-subs", ["subtitles"]);
+  const catalogOnly = descriptor("catalog-only", ["catalog"]);
+
+  const multi = client.normalizeStremioProfileChoices({
+    addons: [masterAddon],
+    lastModified: "2026-12-22T10:00:00Z",
+    profiles: [
+      {
+        id: "master_1",
+        name: "Living Room",
+        isMaster: true,
+        canManageAddons: true,
+        addons: [masterAddon],
+        lastModified: "2026-12-22T10:00:00Z",
+      },
+      {
+        id: "sub_2",
+        name: "Kids",
+        isMaster: false,
+        canManageAddons: false,
+        addons: [catalogOnly],
+        lastModified: null,
+      },
+      {
+        id: "sub_3",
+        name: "Partner",
+        isMaster: false,
+        canManageAddons: true,
+        addons: [subAddon],
+        lastModified: null,
+      },
+    ],
+  });
+  assert.equal(multi.length, 3);
+  assert.equal(multi[0].candidateCount, 1);
+  assert.equal(multi[1].candidateCount, 0);
+  assert.equal(multi[1].canManageAddons, false);
+  assert.equal(multi[2].candidateCount, 1);
+
+  const single = client.normalizeStremioProfileChoices({
+    addons: [masterAddon],
+    lastModified: "2026-12-22T10:00:00Z",
+  });
+  assert.equal(single.length, 1);
+  assert.equal(single[0].isMaster, true);
+  assert.equal(single[0].candidateCount, 1);
+});
+
+test("multi-profile Stremio Link import lets user pick a sub-profile and warns on locked addons", async () => {
+  const masterAddon = descriptor("master-provider", ["stream"]);
+  const partnerAddon = descriptor("partner-provider", ["stream"]);
+  const catalogOnly = descriptor("catalog-only", ["catalog"]);
+  const backedUpCollections = [];
+  const importedDescriptors = [];
+  let includeProfilesSeen = null;
+
+  const accountClient = {
+    async createLinkSession() {
+      return {
+        code: "MULTI-1",
+        link: "https://link.stremio.com/?code=MULTI-1",
+        qrcode: "data:image/png;base64,cXJjb2Rl",
+        expiresAt: Date.now() + 60_000,
+        async readAddonCollection({ onApproved, includeProfiles }) {
+          includeProfilesSeen = includeProfiles;
+          if (onApproved) onApproved();
+          return {
+            addons: [masterAddon],
+            lastModified: "2026-12-22T10:00:00Z",
+            profiles: [
+              {
+                id: "master_1",
+                name: "Main",
+                isMaster: true,
+                canManageAddons: true,
+                addons: [masterAddon],
+                lastModified: "2026-12-22T10:00:00Z",
+              },
+              {
+                id: "sub_kids",
+                name: "Kids",
+                isMaster: false,
+                canManageAddons: true,
+                addons: [catalogOnly],
+                lastModified: null,
+              },
+              {
+                id: "sub_partner",
+                name: "Partner",
+                isMaster: false,
+                canManageAddons: false,
+                addons: [partnerAddon],
+                lastModified: null,
+              },
+            ],
+          };
+        },
+      };
+    },
+  };
+
+  const harness = createRaceHarness(({ url, method, request }) => {
+    if (url === "/api/profile/providers/preview" && method === "POST") {
+      const body = JSON.parse(request.body);
+      return jsonResponse(200, {
+        ok: true,
+        providers: body.descriptors.map((item) => ({
+          manifestId: item.manifest.id,
+          name: item.manifest.name,
+          gatewayEligible: true,
+          supportsStream: true,
+        })),
+      });
+    }
+    if (url === "/api/profile/backups" && method === "POST") {
+      backedUpCollections.push(JSON.parse(request.body).collection);
+      return jsonResponse(200, { ok: true, backup: { id: "backup-partner" } });
+    }
+    if (url === "/api/profile/providers" && method === "PUT") {
+      const body = JSON.parse(request.body);
+      importedDescriptors.push(body.descriptors);
+      return jsonResponse(200, { ok: true, count: body.descriptors.length, revision: 5 });
+    }
+    return undefined;
+  }, accountClient);
+
+  await harness.pair();
+  harness.elements.get("connectStremioBtn").dispatch("click");
+  await waitFor(
+    () => !harness.elements.get("stremioProfilePicker").classList.contains("hidden"),
+    "Stremio profile picker did not appear"
+  );
+  assert.equal(includeProfilesSeen, true);
+
+  const radios = harness.elements.get("stremioProfileList").querySelectorAll("input[data-stremio-profile-index]");
+  assert.equal(radios.length, 3);
+  assert.equal(radios[0].checked, true);
+  assert.match(elementText(harness.elements.get("stremioProfileList")), /addons locked by main profile/i);
+
+  // Choosing a profile with zero stream/subtitle providers keeps picker open with an error.
+  radios[0].checked = false;
+  radios[1].checked = true;
+  harness.elements.get("confirmStremioProfileBtn").dispatch("click");
+  assert.equal(harness.elements.get("stremioProfilePicker").classList.contains("hidden"), false);
+  assert.match(harness.elements.get("stremioStatus").textContent, /No stream or subtitle providers were found in Kids/);
+
+  // Switching to Partner and confirming loads Partner's providers only.
+  radios[1].checked = false;
+  radios[2].checked = true;
+  harness.elements.get("confirmStremioProfileBtn").dispatch("click");
+  await waitFor(
+    () => !harness.elements.get("providerPreview").classList.contains("hidden"),
+    "provider preview did not appear after selecting sub-profile"
+  );
+  assert.equal(harness.elements.get("stremioProfilePicker").classList.contains("hidden"), true);
+
+  harness.elements.get("confirmProvidersBtn").dispatch("click");
+  await waitFor(
+    () => harness.elements.get("installConfiguredBtn").disabled === false,
+    "install did not unlock after sub-profile import"
+  );
+  assert.deepEqual(backedUpCollections, [[partnerAddon]]);
+  assert.deepEqual(importedDescriptors, [[partnerAddon]]);
+  assert.match(harness.elements.get("stremioStatus").textContent, /Imported 1 provider into Jumpgate/);
+  assert.match(harness.elements.get("stremioStatus").textContent, /Stremio profile Partner/);
+  assert.match(harness.elements.get("stremioStatus").textContent, /never tick 'Apply for all profiles'/);
+  assert.match(harness.elements.get("stremioStatus").textContent, /Manage Profiles/);
+});
+
+test("single-profile Stremio Link skips profile picker and opens provider preview directly", async () => {
+  const masterAddon = descriptor("solo-provider", ["stream"]);
+  const accountClient = {
+    async createLinkSession() {
+      return {
+        code: "SOLO-1",
+        link: "https://link.stremio.com/?code=SOLO-1",
+        qrcode: "data:image/png;base64,cXJjb2Rl",
+        expiresAt: Date.now() + 60_000,
+        async readAddonCollection({ onApproved }) {
+          if (onApproved) onApproved();
+          return {
+            addons: [masterAddon],
+            lastModified: "2026-12-22T10:00:00Z",
+            profiles: [
+              {
+                id: "master_1",
+                name: "Main profile",
+                isMaster: true,
+                canManageAddons: true,
+                addons: [masterAddon],
+                lastModified: "2026-12-22T10:00:00Z",
+              },
+            ],
+          };
+        },
+      };
+    },
+  };
+
+  const harness = createRaceHarness(undefined, accountClient);
+  await harness.pair();
+  harness.elements.get("connectStremioBtn").dispatch("click");
+  await waitFor(
+    () => !harness.elements.get("providerPreview").classList.contains("hidden"),
+    "provider preview did not open directly for single-profile account"
+  );
+  assert.equal(harness.elements.get("stremioProfilePicker").classList.contains("hidden"), true);
+});
+
+test("management auth expiry while Stremio profile picker is open cancels and clears picker state", async () => {
+  const masterAddon = descriptor("master-provider", ["stream"]);
+  const subAddon = descriptor("sub-provider", ["stream"]);
+  let linkSignal = null;
+  const accountClient = {
+    async createLinkSession({ signal }) {
+      linkSignal = signal;
+      return {
+        code: "RACE-PROF",
+        link: "https://link.stremio.com/?code=RACE-PROF",
+        qrcode: "data:image/png;base64,cXJjb2Rl",
+        expiresAt: Date.now() + 60_000,
+        async readAddonCollection({ onApproved }) {
+          if (onApproved) onApproved();
+          return {
+            addons: [masterAddon],
+            lastModified: "2026-12-22T10:00:00Z",
+            profiles: [
+              { id: "m", name: "Main", isMaster: true, canManageAddons: true, addons: [masterAddon], lastModified: "2026-12-22T10:00:00Z" },
+              { id: "s", name: "Sub", isMaster: false, canManageAddons: true, addons: [subAddon], lastModified: null },
+            ],
+          };
+        },
+      };
+    },
+  };
+
+  const harness = createRaceHarness(({ url, deviceCallCount }) => {
+    if (url === "/api/profile/devices" && deviceCallCount === 2) {
+      return jsonResponse(401, { ok: false, error: "management_auth_required" });
+    }
+    return undefined;
+  }, accountClient);
+
+  await harness.pair();
+  await waitFor(
+    () => harness.elements.get("refreshDevicesBtn").disabled === false,
+    "initial device refresh did not settle"
+  );
+  harness.elements.get("connectStremioBtn").dispatch("click");
+  await waitFor(
+    () => !harness.elements.get("stremioProfilePicker").classList.contains("hidden"),
+    "Stremio profile picker did not appear"
+  );
+
+  harness.elements.get("refreshDevicesBtn").dispatch("click");
+  await waitFor(
+    () => /Management authorization expired/.test(harness.elements.get("pairStatus").textContent),
+    "management expiry did not trigger"
+  );
+
+  assert.equal(linkSignal.aborted, true);
+  assert.equal(harness.elements.get("stremioProfilePicker").classList.contains("hidden"), true);
+  assert.equal(harness.elements.get("stremioProfileList").children.length, 0);
+  assert.equal(harness.elements.get("providerPreview").classList.contains("hidden"), true);
+  assert.equal(harness.elements.get("installConfiguredBtn").disabled, true);
+
+  // Confirming after invalidation is a no-op and starts zero provider requests.
+  harness.elements.get("confirmStremioProfileBtn").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(harness.providerCalls, []);
+});
+
+test("canceling Stremio profile picker clears state and releases the provider mutex", async () => {
+  const masterAddon = descriptor("master-provider", ["stream"]);
+  const subAddon = descriptor("sub-provider", ["stream"]);
+  const accountClient = {
+    async createLinkSession() {
+      return {
+        code: "CANCEL-PROF",
+        link: "https://link.stremio.com/?code=CANCEL-PROF",
+        qrcode: "data:image/png;base64,cXJjb2Rl",
+        expiresAt: Date.now() + 60_000,
+        async readAddonCollection({ onApproved }) {
+          if (onApproved) onApproved();
+          return {
+            addons: [masterAddon],
+            lastModified: "2026-12-22T10:00:00Z",
+            profiles: [
+              { id: "m", name: "Main", isMaster: true, canManageAddons: true, addons: [masterAddon], lastModified: "2026-12-22T10:00:00Z" },
+              { id: "s", name: "Sub", isMaster: false, canManageAddons: true, addons: [subAddon], lastModified: null },
+            ],
+          };
+        },
+      };
+    },
+  };
+
+  const harness = createRaceHarness(undefined, accountClient);
+  await harness.pair();
+  harness.elements.get("connectStremioBtn").dispatch("click");
+  await waitFor(
+    () => !harness.elements.get("stremioProfilePicker").classList.contains("hidden"),
+    "Stremio profile picker did not appear"
+  );
+
+  harness.elements.get("cancelStremioProfileBtn").dispatch("click");
+  await waitFor(
+    () => harness.elements.get("stremioProfilePicker").classList.contains("hidden"),
+    "Stremio profile picker did not close on cancel"
+  );
+  assert.equal(harness.elements.get("stremioProfileList").children.length, 0);
+  assert.equal(harness.elements.get("connectStremioBtn").disabled, false);
+  assert.match(harness.elements.get("stremioStatus").textContent, /canceled/i);
 });
