@@ -371,3 +371,118 @@ test("CONFIG_SECRET is retained only as explicit legacy migration input", () => 
   assert.equal(config.legacyConfigSecret, "legacy-config-secret");
   assert.notEqual(config.tokenPepper.toString("base64url"), Buffer.from(config.legacyConfigSecret).toString("base64url"));
 });
+
+test("production single-node opt-in allows SQLite + memory with explicit persistent path and strict fail-closed defaults", () => {
+  const cwd = path.resolve("C:/jumpgate-single-node-root");
+  const singleNodeEnv = {
+    NODE_ENV: "production",
+    JUMPGATE_SINGLE_NODE: "1",
+    JUMPGATE_SQLITE_PATH: "data/jumpgate.sqlite3",
+    JUMPGATE_TOKEN_PEPPER: PEPPER,
+    JUMPGATE_ENVELOPE_PRIMARY_KEY_ID: "key-new",
+    JUMPGATE_ENVELOPE_KEYRING: JSON.stringify([
+      { id: "key-old", key: KEY_OLD },
+      { id: "key-new", key: KEY_NEW },
+    ]),
+  };
+
+  const config = loadStorageConfig(singleNodeEnv, { cwd });
+  assert.equal(config.environment, "production");
+  assert.equal(config.singleNode, true);
+  assert.equal(config.durableDriver, "sqlite");
+  assert.equal(config.ttlDriver, "memory");
+  assert.equal(config.sqlitePath, path.resolve(cwd, "data/jumpgate.sqlite3"));
+  assert.equal(config.databaseUrl, null);
+  assert.equal(config.redisUrl, null);
+  assert.equal(config.subtitleS3, null);
+  assert.equal(config.subtitleObjectKeys, null);
+  assert.equal(config.ephemeralSecurityMaterial, false);
+
+  // Explicit sqlite/memory driver values are accepted when JUMPGATE_SINGLE_NODE=1.
+  const explicitDrivers = loadStorageConfig(
+    {
+      ...singleNodeEnv,
+      JUMPGATE_DURABLE_DRIVER: "sqlite",
+      JUMPGATE_TTL_DRIVER: "memory",
+    },
+    { cwd }
+  );
+  assert.equal(explicitDrivers.singleNode, true);
+  assert.equal(explicitDrivers.durableDriver, "sqlite");
+  assert.equal(explicitDrivers.ttlDriver, "memory");
+
+  // Default NODE_ENV=production (unset or "0") stays strictly fail-closed on sqlite/memory.
+  for (const flag of [undefined, "", "0"]) {
+    const env = {
+      ...singleNodeEnv,
+      JUMPGATE_DURABLE_DRIVER: "sqlite",
+      JUMPGATE_TTL_DRIVER: "memory",
+    };
+    if (flag === undefined) delete env.JUMPGATE_SINGLE_NODE;
+    else env.JUMPGATE_SINGLE_NODE = flag;
+    assert.throws(
+      () => loadStorageConfig(env, { cwd }),
+      /production requires PostgreSQL durable storage and Redis TTL storage/
+    );
+  }
+
+  // Invalid boolean values are rejected.
+  for (const invalid of ["true", "yes", " 1", "2"]) {
+    assert.throws(
+      () => loadStorageConfig({ ...singleNodeEnv, JUMPGATE_SINGLE_NODE: invalid }, { cwd }),
+      /JUMPGATE_SINGLE_NODE must be 0 or 1/
+    );
+  }
+
+  // Single-node production requires explicit persistent JUMPGATE_SQLITE_PATH and refuses :memory:.
+  const withoutPath = { ...singleNodeEnv };
+  delete withoutPath.JUMPGATE_SQLITE_PATH;
+  assert.throws(() => loadStorageConfig(withoutPath, { cwd }), /JUMPGATE_SQLITE_PATH is required/);
+  assert.throws(
+    () => loadStorageConfig({ ...singleNodeEnv, JUMPGATE_SQLITE_PATH: ":memory:" }, { cwd }),
+    /may not use :memory:/
+  );
+  assert.throws(
+    () =>
+      loadStorageConfig(
+        { ...singleNodeEnv, JUMPGATE_SQLITE_PATH: "file:memdb?mode=memory" },
+        { cwd }
+      ),
+    /may not use :memory:/
+  );
+
+  // Single-node production rejects mismatched durable/TTL drivers and missing security material.
+  assert.throws(
+    () => loadStorageConfig({ ...singleNodeEnv, JUMPGATE_DURABLE_DRIVER: "memory" }, { cwd }),
+    /production single-node mode requires SQLite durable storage and memory TTL storage/
+  );
+  assert.throws(
+    () => loadStorageConfig({ ...singleNodeEnv, JUMPGATE_DURABLE_DRIVER: "postgres" }, { cwd }),
+    /production single-node mode requires SQLite durable storage and memory TTL storage/
+  );
+  assert.throws(
+    () => loadStorageConfig({ ...singleNodeEnv, JUMPGATE_TTL_DRIVER: "redis" }, { cwd }),
+    /production single-node mode requires SQLite durable storage and memory TTL storage/
+  );
+  for (const field of [
+    "JUMPGATE_TOKEN_PEPPER",
+    "JUMPGATE_ENVELOPE_PRIMARY_KEY_ID",
+    "JUMPGATE_ENVELOPE_KEYRING",
+  ]) {
+    const missing = { ...singleNodeEnv };
+    delete missing[field];
+    assert.throws(() => loadStorageConfig(missing, { cwd }), new RegExp(field));
+  }
+
+  // UAT strictly forbids JUMPGATE_SINGLE_NODE=1.
+  assert.throws(
+    () => loadStorageConfig({ ...singleNodeEnv, NODE_ENV: "uat" }, { cwd }),
+    /JUMPGATE_SINGLE_NODE is not permitted in uat/
+  );
+});
+
+test("checked-in fly.toml never enables JUMPGATE_SINGLE_NODE", () => {
+  const fs = require("node:fs");
+  const flyToml = fs.readFileSync(path.join(__dirname, "..", "fly.toml"), "utf8");
+  assert.equal(flyToml.includes("JUMPGATE_SINGLE_NODE"), false);
+});

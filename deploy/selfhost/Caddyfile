@@ -1,0 +1,4 @@
+{$JUMPGATE_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy bridge:7515
+}

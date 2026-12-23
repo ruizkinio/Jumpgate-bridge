@@ -67,6 +67,7 @@ const {
 } = require("./lib/profile-provisioner");
 const {
   createStorageRuntime,
+  isSingleNodeProduction,
   loadStorageConfig,
 } = require("./lib/storage");
 const { isProductionLikeEnvironment } = require("./lib/runtime-environment");
@@ -101,12 +102,13 @@ function parseBuildSha(value) {
 const ENCRYPTION_KEY = crypto.scryptSync(process.env.CONFIG_SECRET, "jumpgate-bridge-v1", 32);
 const BUILD_SHA = parseBuildSha(process.env.JUMPGATE_BUILD_SHA);
 
+const SINGLE_NODE_PRODUCTION = isSingleNodeProduction(process.env);
 const TRAKT_CLIENT_ID =
   process.env.TRAKT_CLIENT_ID ||
   "d4161a7a106424551add171e5470112e4afdaf2438e6ef2fe0548edc75924868";
 const TRAKT_CLIENT_SECRET = (process.env.TRAKT_CLIENT_SECRET || "").trim();
 if (!TRAKT_CLIENT_SECRET) {
-  if (process.env.NODE_ENV === "production") {
+  if (process.env.NODE_ENV === "production" && !SINGLE_NODE_PRODUCTION) {
     console.error("FATAL: TRAKT_CLIENT_SECRET environment variable is required in production");
     process.exit(1);
   }
@@ -1466,6 +1468,9 @@ function managementTraktCallbackFailure(stage, error) {
   } else if (code === "trakt_callback_profile_changed" || code === "trakt_generation_changed") {
     category = "profile_changed";
     message = "This Jumpgate profile changed while Trakt was connecting. Start again.";
+  } else if (code === "trakt_not_configured") {
+    category = "not_configured";
+    message = "Trakt is not configured on this Bridge instance.";
   } else if (code === "trakt_exchange_invalid_client") {
     category = "invalid_client";
     message = "The Bridge Trakt application is not configured correctly. Contact the deployment owner.";
@@ -1640,7 +1645,11 @@ async function exchangeTraktAuthCode(code, redirectUri) {
   if (testTraktAuthCodeExchange) {
     return normalizeTraktTokens(await testTraktAuthCodeExchange(code, redirectUri));
   }
-  if (!TRAKT_CLIENT_SECRET) throw new Error("TRAKT_CLIENT_SECRET is not configured");
+  if (!TRAKT_CLIENT_SECRET) {
+    const error = new Error("TRAKT_CLIENT_SECRET is not configured");
+    error.code = "trakt_not_configured";
+    throw error;
+  }
   const payload = {
     code,
     client_id: TRAKT_CLIENT_ID,
@@ -1691,7 +1700,11 @@ async function refreshTraktToken(refreshToken) {
   if (testTraktRefresh) {
     return normalizeTraktTokens(await testTraktRefresh(refreshToken));
   }
-  if (!TRAKT_CLIENT_SECRET) throw new Error("TRAKT_CLIENT_SECRET is not configured");
+  if (!TRAKT_CLIENT_SECRET) {
+    const error = new Error("TRAKT_CLIENT_SECRET is not configured");
+    error.code = "trakt_not_configured";
+    throw error;
+  }
   const payload = {
     refresh_token: refreshToken,
     client_id: TRAKT_CLIENT_ID,
@@ -3975,6 +3988,15 @@ app.post(
   asyncHandler(requireManagementTraktLaunchAuth),
   asyncHandler(requireManagementTraktLaunchRateLimit),
   asyncHandler(async (req, res) => {
+    if (!TRAKT_CLIENT_SECRET) {
+      return rejectManagementTraktRequest(
+        req,
+        res,
+        "Trakt is not configured on this Bridge instance.",
+        503,
+        "trakt_not_configured"
+      );
+    }
     let issued = null;
     try {
       const profileId = req.managementBinding.profileId;
@@ -4068,6 +4090,12 @@ app.get(
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Referrer-Policy", "no-referrer");
+    if (!TRAKT_CLIENT_SECRET) {
+      return rejectManagementTraktLaunch(
+        res,
+        "Trakt is not configured on this Bridge instance."
+      );
+    }
     if (!MANAGEMENT_OAUTH_STATE_TOKEN_PATTERN.test(stateToken)) {
       return rejectManagementTraktLaunch(
         res,

@@ -1,0 +1,85 @@
+services:
+  bridge:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      JUMPGATE_SINGLE_NODE: "1"
+      HOST: 0.0.0.0
+      PORT: "7515"
+      JUMPGATE_DURABLE_DRIVER: sqlite
+      JUMPGATE_TTL_DRIVER: memory
+      JUMPGATE_SQLITE_PATH: /app/.data/jumpgate.sqlite3
+    volumes:
+      - jumpgate-data:/app/.data
+    ports:
+      - "127.0.0.1:${JUMPGATE_LOCAL_PORT:-7515}:7515"
+    mem_limit: 512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:7515/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    profiles:
+      - caddy
+    restart: unless-stopped
+    depends_on:
+      bridge:
+        condition: service_healthy
+    environment:
+      JUMPGATE_DOMAIN: "${JUMPGATE_DOMAIN:-}"
+    command:
+      [
+        "/bin/sh",
+        "-eu",
+        "-c",
+        'test -n "$$JUMPGATE_DOMAIN" || { echo "Set JUMPGATE_DOMAIN in .env for the caddy profile" >&2; exit 1; }; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile',
+      ]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    security_opt:
+      - no-new-privileges:true
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles:
+      - tunnel
+    restart: unless-stopped
+    depends_on:
+      bridge:
+        condition: service_healthy
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:-}"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  jumpgate-data:
+  caddy-data:
+  caddy-config:
