@@ -158,6 +158,11 @@ test("release configuration is production-only and resolves the guarded Redis ph
     })
   );
   assert.equal(v6.redisAction, "advance-v6");
+
+  assert.throws(
+    () => loadReleaseProtocolConfig(productionEnvironment({ JUMPGATE_SINGLE_NODE: "1" })),
+    (error) => error.code === "production_release_config_invalid"
+  );
   assert.equal(v6.timeoutMs, 300000);
 });
 

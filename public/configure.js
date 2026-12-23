@@ -271,7 +271,10 @@
     return target.href;
   }
 
-  function managementFailureMessage(status) {
+  function managementFailureMessage(status, errorCode) {
+    if (errorCode === "trakt_not_configured") {
+      return "Trakt is not configured on this Bridge instance.";
+    }
     if (status === 401 || status === 403) return "Pair Jumpgate again to authorize profile changes.";
     if (status === 404) return "This profile item is no longer available. Refresh and try again.";
     if (status === 409) return "The profile changed while this action was running. Refresh and try again.";
@@ -446,7 +449,7 @@
         (expectedStatus !== undefined && response.status !== expectedStatus) ||
         (response.status !== 204 && (!isRecord(body) || body.ok !== true))
       ) {
-        throw new Error(managementFailureMessage(response.status));
+        throw new Error(managementFailureMessage(response.status, isRecord(body) ? body.error : null));
       }
       return body || { ok: true };
     }

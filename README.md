@@ -90,11 +90,13 @@ https://jumpgate-bridge.fly.dev/auth/trakt/callback
 
 - Node.js 24 LTS and npm for a plain local install.
 - HTTPS at the public edge for Stremio clients outside localhost.
-- `TRAKT_CLIENT_SECRET` is required at production startup. `TRAKT_CLIENT_ID` may use
+- `TRAKT_CLIENT_SECRET` is required at multi-node production startup (optional when
+  `JUMPGATE_SINGLE_NODE=1` or in development when Trakt is off). `TRAKT_CLIENT_ID` may use
   the intentional public fallback, but normal public deployments should configure
-  their registered Trakt application pair. Development can omit both when Trakt is off.
+  their registered Trakt application pair.
 - PostgreSQL and a standalone Redis 7 or 8 primary with `noeviction` for
-  `NODE_ENV=production`.
+  multi-node `NODE_ENV=production`, or SQLite + in-memory TTL storage when explicitly
+  opting into `JUMPGATE_SINGLE_NODE=1` (see [deploy/selfhost/README.md](deploy/selfhost/README.md)).
 
 ### Local Single-Node Startup
 
@@ -140,6 +142,19 @@ forward traffic to Bridge; `-p 127.0.0.1:7515:7515` still publishes the port onl
 the host loopback interface. Put an HTTPS reverse proxy in front before exposing it
 beyond the host. The image installs `better-sqlite3` as a production dependency even
 though npm omits development dependencies.
+
+### Production Single-Node Self-Host ($0/month)
+
+For personal or small-group always-on hosting without external PostgreSQL, Redis, or
+S3 services (such as Oracle Cloud Always Free, Google Cloud `e2-micro`, or a home
+mini-PC/NAS with Cloudflare Tunnel), Bridge supports an explicit production-hardened
+single-node opt-in (`NODE_ENV=production` + `JUMPGATE_SINGLE_NODE=1` with an explicit
+persistent `JUMPGATE_SQLITE_PATH`). All production security controls (HTTPS
+`PUBLIC_BASE_URL`, HSTS, `Secure` cookies, envelope encryption, SSRF blocks, and no
+`/test-encrypt`) remain active, while `TRAKT_CLIENT_SECRET` becomes optional.
+
+See the turnkey Docker Compose, Caddy, and Cloudflare Tunnel kit in
+[deploy/selfhost/README.md](deploy/selfhost/README.md).
 
 ### Production Topology
 
@@ -250,6 +265,7 @@ playback context.
 | Mode                    | Durable records                  | Short-lived coordination | Scaling rule                                                               |
 | ----------------------- | -------------------------------- | ------------------------ | -------------------------------------------------------------------------- |
 | Development single-node | SQLite at `JUMPGATE_SQLITE_PATH` | Process memory           | One Bridge process; mount `.data` in Docker                                |
+| Production single-node (`JUMPGATE_SINGLE_NODE=1`) | SQLite at explicit `JUMPGATE_SQLITE_PATH` | Process memory | Strictly one Bridge replica; mount persistent volume in Docker |
 | Production              | PostgreSQL via `DATABASE_URL`    | Redis via `REDIS_URL`    | Every replica must share the same PostgreSQL, Redis, and security material |
 | Test                    | In-memory by default             | In-memory by default     | Test-only                                                                  |
 
@@ -296,16 +312,17 @@ envelope key or as `CONFIG_SECRET`.
 | ---------------------------------- | ---------------------------------------------------- | ------------------------------------------------ |
 | `PORT`                             | `7515`                                               | Optional; the listening port                     |
 | `NODE_ENV`                         | `development`                                        | Must be `production` for the production topology |
+| `JUMPGATE_SINGLE_NODE`             | `0`                                                  | Optional `1` opt-in for single-replica SQLite + memory production (forbidden in `uat` and Fly) |
 | `HOST`                             | `127.0.0.1`                                          | Defaults to `0.0.0.0`                            |
 | `PUBLIC_BASE_URL`                  | Derived only for loopback when omitted               | Required canonical HTTPS origin                  |
 | `JUMPGATE_TRUST_PROXY`             | `0`                                                  | Required explicit direct/proxy hop setting       |
-| `JUMPGATE_DURABLE_DRIVER`          | `sqlite`                                             | Must be `postgres`                               |
-| `JUMPGATE_TTL_DRIVER`              | `memory`                                             | Must be `redis`                                  |
+| `JUMPGATE_DURABLE_DRIVER`          | `sqlite`                                             | Must be `postgres` (or `sqlite` with `JUMPGATE_SINGLE_NODE=1`) |
+| `JUMPGATE_TTL_DRIVER`              | `memory`                                             | Must be `redis` (or `memory` with `JUMPGATE_SINGLE_NODE=1`) |
 | `JUMPGATE_PROVIDER_MUTATION_MODE`  | `fenced`                                             | Production requires `fenced`                     |
 | `JUMPGATE_POSTGRES_MIGRATION_CEILING` | Latest migration when omitted                     | Required exact migration version                 |
 | `JUMPGATE_REDIS_PLAYBACK_WRITE_VERSION` | `4`                                              | Production requires `4`                          |
 | `JUMPGATE_REDIS_PLAYBACK_CLAIM_ROLLOUT_MODE` | `v6` outside a managed transition             | Final production state is `v6`; `transition` is release-command only |
-| `JUMPGATE_SQLITE_PATH`             | `.data/jumpgate.sqlite3`                             | Not used                                         |
+| `JUMPGATE_SQLITE_PATH`             | `.data/jumpgate.sqlite3`                             | Not used (required explicit persistent path with `JUMPGATE_SINGLE_NODE=1`) |
 | `DATABASE_URL`                     | Not used                                             | Required PostgreSQL URL                          |
 | `REDIS_URL`                        | Not used                                             | Required Redis or TLS `rediss` URL               |
 | `JUMPGATE_SUBTITLE_S3_BUCKET`      | Not used                                             | Required private bucket; dedicate operationally  |
@@ -323,7 +340,7 @@ envelope key or as `CONFIG_SECRET`.
 | `JUMPGATE_ENVELOPE_PRIMARY_KEY_ID` | Required key id                                      | Required key id                                  |
 | `JUMPGATE_ENVELOPE_KEYRING`        | Required JSON keyring with 32-byte keys              | Required secret JSON                             |
 | `TRAKT_CLIENT_ID`                  | Intentional public fallback                          | Fallback allowed; configure the registered id    |
-| `TRAKT_CLIENT_SECRET`              | Optional when Trakt is disabled                      | Required by production startup                   |
+| `TRAKT_CLIENT_SECRET`              | Optional when Trakt is disabled                      | Required by multi-node production startup; optional when `JUMPGATE_SINGLE_NODE=1` |
 | `TMDB_API_KEY`                     | Optional                                             | Optional metadata enhancement                    |
 | `JUMPGATE_DEPLOYMENT_STATUS`       | `Pre-release deployment`                             | Optional operator-supplied status, maximum 80 characters |
 | `JUMPGATE_PRIVACY_POLICY_URL`      | No link published                                    | Optional HTTPS URL; configure all three policy URLs together |
