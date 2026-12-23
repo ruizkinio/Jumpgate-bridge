@@ -542,3 +542,21 @@ sqliteTest(
     assert.equal(deleted.deleted, true);
   }
 );
+
+test("self-host docker-compose keeps optional profiles decoupled without unconditional required interpolation", () => {
+  const composePath = path.join(ROOT, "deploy", "selfhost", "docker-compose.yml");
+  const compose = fs.readFileSync(composePath, "utf8");
+
+  // Docker Compose evaluates ${VAR:?err} and ${VAR?err} before filtering --profile.
+  assert.doesNotMatch(
+    compose,
+    /\$\{[A-Za-z0-9_]+:?\?/,
+    "docker-compose.yml must not use unconditional required interpolation that blocks inactive profiles"
+  );
+  assert.match(compose, /JUMPGATE_SINGLE_NODE:\s*"1"/);
+  assert.match(compose, /NODE_ENV:\s*production/);
+  assert.match(compose, /JUMPGATE_DOMAIN:\s*"\$\{JUMPGATE_DOMAIN:-\}"/);
+  assert.match(compose, /TUNNEL_TOKEN:\s*"\$\{CLOUDFLARE_TUNNEL_TOKEN:-\}"/);
+  assert.match(compose, /profiles:\s*\r?\n\s*-\s*caddy/);
+  assert.match(compose, /profiles:\s*\r?\n\s*-\s*tunnel/);
+});

@@ -46,7 +46,14 @@ services:
       bridge:
         condition: service_healthy
     environment:
-      JUMPGATE_DOMAIN: "${JUMPGATE_DOMAIN:?Set JUMPGATE_DOMAIN in .env for the caddy profile}"
+      JUMPGATE_DOMAIN: "${JUMPGATE_DOMAIN:-}"
+    command:
+      [
+        "/bin/sh",
+        "-eu",
+        "-c",
+        'test -n "$$JUMPGATE_DOMAIN" || { echo "Set JUMPGATE_DOMAIN in .env for the caddy profile" >&2; exit 1; }; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile',
+      ]
     ports:
       - "80:80"
       - "443:443"
@@ -68,7 +75,7 @@ services:
         condition: service_healthy
     command: tunnel --no-autoupdate run
     environment:
-      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env for the tunnel profile}"
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:-}"
     security_opt:
       - no-new-privileges:true
 
