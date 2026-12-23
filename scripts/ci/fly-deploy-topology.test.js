@@ -1001,10 +1001,13 @@ record_append() (
   if [[ "$hold" != "0" ]]; then
     sleep "$hold"
   fi
-  {
-    printf '%s\0' "$#"
-    printf '%s\0' "$@"
-  } >>"$record"
+  local record_interrupted=0
+  trap 'record_interrupted=1' HUP INT TERM
+  printf '%s\0' "$#" "$@" >>"$record"
+  if [[ "$record_interrupted" -ne 0 ]]; then
+    exit 70
+  fi
+  trap 'exit 70' HUP INT TERM
 )
 `;
 
@@ -1718,14 +1721,30 @@ function validateWorkflow(source) {
 
 function readDockerRecord(filename) {
   if (!fs.existsSync(filename)) return [];
-  const fields = fs.readFileSync(filename).toString("utf8").split("\0");
-  fields.pop();
+  const raw = fs.readFileSync(filename);
+  const fields = raw.toString("utf8").split("\0");
+  const trailing = fields.pop();
+  assert.equal(
+    trailing,
+    "",
+    `unterminated Docker record (${path.basename(filename)} bytes=${raw.length} trailingLen=${trailing?.length ?? 0})`
+  );
   const records = [];
   for (let index = 0; index < fields.length; ) {
-    const count = Number(fields[index]);
-    assert.equal(Number.isSafeInteger(count) && count > 0, true, "invalid Docker record");
+    const token = fields[index];
+    const count = Number(token);
+    const safeSample = token.replace(/[^A-Za-z0-9_.:/=-]/g, "?").slice(0, 32);
+    assert.equal(
+      Number.isSafeInteger(count) && count > 0,
+      true,
+      `invalid Docker record (${path.basename(filename)} bytes=${raw.length} record=${records.length} index=${index}/${fields.length} tokenLen=${token.length} sample=${JSON.stringify(safeSample)} prev=${JSON.stringify(records.at(-1)?.slice(0, 3) ?? null)})`
+    );
     index += 1;
-    assert.equal(index + count <= fields.length, true, "truncated Docker record");
+    assert.equal(
+      index + count <= fields.length,
+      true,
+      `truncated Docker record (${path.basename(filename)} bytes=${raw.length} record=${records.length} count=${count} remaining=${fields.length - index})`
+    );
     records.push(fields.slice(index, index + count));
     index += count;
   }
