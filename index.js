@@ -50,8 +50,24 @@ const {
   waitForRequest,
 } = require("./lib/release-validation");
 const UAT_VOBSUB_FIXTURE = require("./lib/uat-vobsub-fixture");
-const { HistoryService, projectCanonicalIdentity } = require("./lib/history-service");
+const { HistoryService, projectCanonicalIdentity, toHistoryDto } = require("./lib/history-service");
 const { assertCanonicalUuid } = require("./lib/history-protocol");
+const {
+  ContractValidationError,
+  parseHistoryChangesQuery,
+  parseHomeFeedbackRequest,
+  parseHomeImpressionsRequest,
+  parsePlaybackTelemetryRequest,
+  parseSourceQueryStreamRequest,
+  parseSourceResolveRequest,
+} = require("./lib/appliance-contracts");
+const {
+  buildCandidateSummary,
+  compareRankedCandidates,
+  evaluateCandidateForDevice,
+  extractSafeTransportPayload,
+  isAcceptableCandidate,
+} = require("./lib/am6b-source-ranker");
 const {
   getPreparedHttpResponse,
   normalizePreparedHttpHeadResponse,
@@ -2494,6 +2510,97 @@ function sendLegacyIdentityGone(res) {
 
 app.post("/v1/trakt/scrobble/:event", (_req, res) => sendLegacyLifecycleGone(res));
 
+function sendApplianceContractError(res, error) {
+  if (isDeviceDisclosureFenceError(error)) return sendDeviceDisclosureFenceFailure(res);
+  if (error instanceof ContractValidationError) {
+    return res.status(error.status || 400).json({ ok: false, error: error.code });
+  }
+  const code = error && typeof error.code === "string" ? error.code : "";
+  if (code === "source_selection_not_found" || code === "playback_session_not_found") {
+    return res.status(404).json({ ok: false, error: code });
+  }
+  if (code === "source_selection_expired") {
+    return res.status(410).json({ ok: false, error: code });
+  }
+  if (
+    code === "behavioral_event_conflict" ||
+    code === "telemetry_cannot_set_completion" ||
+    code === "telemetry_session_stale" ||
+    code === "history_generation_changed" ||
+    code === "source_selection_stale" ||
+    code === "source_resolve_attempt_conflict" ||
+    code === "source_selection_already_resolved"
+  ) {
+    return res.status(409).json({ ok: false, error: code });
+  }
+  if (code === "appliance_behavioral_storage_unavailable") {
+    return res.status(503).json({ ok: false, error: code });
+  }
+  if (error instanceof TypeError || error instanceof RangeError) {
+    return res.status(400).json({ ok: false, error: "invalid_appliance_request" });
+  }
+  throw error;
+}
+
+function requireBehavioralEventsRepository() {
+  const repo = repositories().behavioralEvents;
+  if (!repo) {
+    const error = new Error("appliance behavioral storage is unavailable");
+    error.code = "appliance_behavioral_storage_unavailable";
+    error.status = 503;
+    throw error;
+  }
+  return repo;
+}
+
+app.get(
+  "/v1/history/changes",
+  setHistoryResponseHeaders,
+  asyncHandler(requireDeviceAuth),
+  asyncHandler(async (req, res) => {
+    res.setHeader("Pragma", "no-cache");
+    try {
+      const { since, limit } = parseHistoryChangesQuery(req.query);
+      const binding = req.deviceBinding;
+      const rows = await repositories().history.changes(binding.profileId, {
+        afterSequence: since,
+        limit: limit + 1,
+      });
+      const hasMore = rows.length > limit;
+      const page = hasMore ? rows.slice(0, limit) : rows;
+      const changes = page.map((row) => ({
+        contentKey: row.contentKey,
+        changeSequence: row.changeSequence,
+        revision: row.revision,
+        deleted: row.deletedAt !== null,
+        deletedAt: row.deletedAt,
+        updatedAt: row.updatedAt,
+        entry: row.deletedAt === null ? toHistoryDto(row) : null,
+      }));
+      const nextCursor = page.length > 0 ? page[page.length - 1].changeSequence : since;
+      const prepared = preparedJsonResponse(
+        200,
+        {
+          ok: true,
+          historyGeneration: binding.historyGeneration,
+          since,
+          nextCursor,
+          hasMore,
+          changes,
+        },
+        {
+          "cache-control": "no-store",
+          pragma: "no-cache",
+        }
+      );
+      await commitDeviceResponse(binding, res, prepared);
+      return;
+    } catch (error) {
+      return sendApplianceContractError(res, error);
+    }
+  })
+);
+
 app.get(
   "/v1/history/:contentKey",
   setHistoryResponseHeaders,
@@ -2534,6 +2641,418 @@ app.post(
       await commitDeviceResponse(req.deviceBinding, res, prepared);
     } catch (error) {
       return sendHistoryGrantFailure(res, error);
+    }
+  })
+);
+
+app.post(
+  "/v1/playback/telemetry",
+  setHistoryResponseHeaders,
+  asyncHandler(requireDeviceAuth),
+  express.raw({ type: "application/json", limit: "16kb" }),
+  asyncHandler(async (req, res) => {
+    res.setHeader("Pragma", "no-cache");
+    try {
+      const binding = req.deviceBinding;
+      const behavioralEvents = requireBehavioralEventsRepository();
+      const parsed = parsePlaybackTelemetryRequest(req.body);
+      const telemetry = parsed.telemetry;
+      const historyGrants = repositories().historyGrants;
+      const grant = typeof historyGrants.getGrantAuthorityBySession === "function"
+        ? await historyGrants.getGrantAuthorityBySession(binding.profileId, telemetry.sessionId)
+        : await historyGrants.getGrantBySession(binding.profileId, telemetry.sessionId);
+      if (!grant || grant.deviceId !== binding.deviceId) {
+        return res.status(404).json({ ok: false, error: "playback_session_not_found" });
+      }
+      if (
+        grant.status === "revoked" ||
+        grant.status === "superseded" ||
+        grant.status === "reserved" ||
+        grant.attemptId !== telemetry.attemptId ||
+        grant.sessionRevision !== telemetry.sessionRevision ||
+        (grant.historyGeneration !== undefined &&
+          grant.historyGeneration !== binding.historyGeneration)
+      ) {
+        return res.status(409).json({ ok: false, error: "telemetry_session_stale" });
+      }
+      let contentKey = grant.contentKey || null;
+      let canonicalIdentity = grant.canonicalIdentity || null;
+      let providerId = null;
+      const activeClaim = await repositories().playbackContexts.getActiveClaim(
+        binding.profileId,
+        binding.deviceId,
+        telemetry.sessionId
+      );
+      if (activeClaim && activeClaim.context) {
+        if (!contentKey && activeClaim.context.contentKey) {
+          contentKey = activeClaim.context.contentKey;
+        }
+        if (!canonicalIdentity && activeClaim.context.canonicalIdentity) {
+          canonicalIdentity = activeClaim.context.canonicalIdentity;
+        }
+        if (activeClaim.context.source && typeof activeClaim.context.source.provider === "string") {
+          providerId = activeClaim.context.source.provider;
+        }
+      }
+
+      const stored = await behavioralEvents.recordTelemetry({
+        profileId: binding.profileId,
+        deviceId: binding.deviceId,
+        deviceGeneration: binding.deviceGeneration,
+        historyGeneration: binding.historyGeneration,
+        eventId: telemetry.eventId,
+        attemptId: telemetry.attemptId,
+        sessionId: telemetry.sessionId,
+        sessionRevision: telemetry.sessionRevision,
+        eventKind: telemetry.eventKind,
+        contentKey,
+        canonicalIdentity,
+        providerId,
+        watchedMs: telemetry.watchedMs,
+        durationMs: telemetry.durationMs,
+        requestDigest: parsed.requestDigest,
+        payload: telemetry,
+      });
+      const prepared = preparedJsonResponse(
+        200,
+        {
+          ok: true,
+          status: stored.status,
+          eventId: stored.event.eventId,
+          outcomeClass: stored.event.outcomeClass,
+          completed: false,
+        },
+        {
+          "cache-control": "no-store",
+          pragma: "no-cache",
+        }
+      );
+      await commitDeviceResponse(binding, res, prepared);
+      return;
+    } catch (error) {
+      return sendApplianceContractError(res, error);
+    }
+  })
+);
+
+const SOURCE_SELECTION_TTL_MS = 10 * 60 * 1000;
+const MAX_SOURCE_QUERY_STREAM_BYTES = 1024 * 1024;
+
+app.post(
+  "/v1/sources/query-stream",
+  asyncHandler(requireDeviceAuth),
+  express.raw({ type: "application/json", limit: "8kb" }),
+  asyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const abort = requestAbortSignal(req, res);
+    const binding = req.deviceBinding;
+    let headersCommitted = false;
+    let bytesWritten = 0;
+
+    const writeNdjsonFrame = (frame) => {
+      if (abort.signal.aborted || res.writableEnded) return false;
+      const line = JSON.stringify(frame) + "\n";
+      const lineBytes = Buffer.byteLength(line, "utf8");
+      if (bytesWritten + lineBytes > MAX_SOURCE_QUERY_STREAM_BYTES) return false;
+      bytesWritten += lineBytes;
+      res.write(line);
+      return true;
+    };
+
+    try {
+      const behavioralEvents = requireBehavioralEventsRepository();
+      const parsed = parseSourceQueryStreamRequest(req.body);
+      const queryId = "sq_" + crypto.randomBytes(18).toString("base64url");
+      const expiresAt = Date.now() + SOURCE_SELECTION_TTL_MS;
+      const allEvaluated = [];
+
+      const ensureStreamStarted = async () => {
+        if (headersCommitted) return;
+        await profileLifecycleService.commitDisclosure(binding, () => {
+          if (abort.signal.aborted) {
+            const error = new Error("source query stream was aborted");
+            error.name = "AbortError";
+            throw error;
+          }
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store");
+          res.setHeader("Pragma", "no-cache");
+          res.setHeader("X-Content-Type-Options", "nosniff");
+          if (typeof res.flushHeaders === "function") res.flushHeaders();
+          headersCommitted = true;
+        });
+      };
+
+      await ensureStreamStarted();
+
+      const progressive = await providerGatewayService.queryProgressive(
+        binding.profileId,
+        parsed.request,
+        {
+          signal: abort.signal,
+          firstAcceptableMs: parsed.firstAcceptableMs,
+          maxWaitMs: parsed.maxWaitMs,
+          display: parsed.display,
+          isAcceptable: (batch) =>
+            batch.items.some((item) =>
+              isAcceptableCandidate(
+                evaluateCandidateForDevice(
+                  {
+                    providerId: item.providerId,
+                    providerOrdinal: item.providerOrdinal,
+                    streamIndex: item.streamIndex,
+                    stream: item.stream,
+                    fingerprints: item.context.fingerprints,
+                  },
+                  {
+                    deviceProfile: parsed.deviceProfile,
+                    preferences: parsed.preferences,
+                  }
+                )
+              )
+            ),
+          onProviderBatch: async (batch) => {
+            if (abort.signal.aborted) return;
+            const effectiveProviderRevision =
+              batch.snapshot && typeof batch.snapshot.providerRevision === "string"
+                ? batch.snapshot.providerRevision
+                : "0";
+            const effectivePlaybackGeneration =
+              batch.snapshot && typeof batch.snapshot.generation === "string"
+                ? batch.snapshot.generation
+                : binding.playbackGeneration;
+            const summaries = [];
+            for (const item of batch.items) {
+              const candidateId = "sc_" + crypto.randomBytes(12).toString("base64url");
+              const evaluated = evaluateCandidateForDevice(
+                {
+                  candidateId,
+                  providerId: item.providerId,
+                  providerOrdinal: item.providerOrdinal,
+                  streamIndex: item.streamIndex,
+                  stream: item.stream,
+                  fingerprints: item.context.fingerprints,
+                },
+                {
+                  deviceProfile: parsed.deviceProfile,
+                  preferences: parsed.preferences,
+                }
+              );
+              const transportPayload = extractSafeTransportPayload(
+                item.stream,
+                item.context.fingerprints
+              );
+              await behavioralEvents.saveSourceSelection({
+                profileId: binding.profileId,
+                deviceId: binding.deviceId,
+                profileRevision: binding.profileRevision,
+                deviceGeneration: binding.deviceGeneration,
+                providerRevision: effectiveProviderRevision,
+                playbackGeneration: effectivePlaybackGeneration,
+                queryId,
+                candidateId,
+                providerId: item.providerId,
+                contentKey: item.context.contentKey,
+                transportPayload,
+                expiresAt,
+              });
+              allEvaluated.push(evaluated);
+              summaries.push(buildCandidateSummary(evaluated));
+            }
+            summaries.sort((left, right) => right.score - left.score);
+            writeNdjsonFrame({
+              type: "provider_batch",
+              queryId,
+              deviceProfile: parsed.deviceProfile,
+              providerId: batch.providerId,
+              providerOrdinal: batch.providerOrdinal,
+              status: batch.status,
+              errorCode: batch.errorCode,
+              expiresAt,
+              candidates: summaries,
+            });
+          },
+        }
+      );
+
+      if (abort.signal.aborted || res.writableEnded) return;
+      allEvaluated.sort(compareRankedCandidates);
+      const primary = allEvaluated.filter((item) => item.autoSelectable);
+      const alternatives = allEvaluated.filter((item) => !item.autoSelectable);
+      const recommended = primary.length > 0 ? primary[0] : null;
+      const downgradeWarning =
+        recommended === null && alternatives.length > 0
+          ? alternatives.every((item) => item.quarantined)
+            ? "only_quarantined_sources_available"
+            : "no_source_meets_quality_floor"
+          : null;
+
+      writeNdjsonFrame({
+        type: "complete",
+        queryId,
+        deviceProfile: parsed.deviceProfile,
+        expiresAt,
+        recommendedCandidateId: recommended ? recommended.candidateId : null,
+        primaryCandidateIds: primary.map((item) => item.candidateId),
+        alternativeCandidateIds: alternatives.map((item) => item.candidateId),
+        downgradeWarning,
+        cached: progressive.cached,
+        totalProviders: progressive.totalProviders,
+        settledProviders: progressive.settledProviders,
+        pendingProviders: progressive.pendingProviders,
+        timedOut: progressive.timedOut,
+        firstAcceptableElapsedMs: progressive.firstAcceptableElapsedMs,
+        elapsedMs: progressive.elapsedMs,
+      });
+      res.end();
+      return;
+    } catch (error) {
+      if (abort.signal.aborted) return;
+      if (headersCommitted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      return sendApplianceContractError(res, error);
+    } finally {
+      abort.cleanup();
+    }
+  })
+);
+
+app.post(
+  "/v1/sources/resolve",
+  asyncHandler(requireDeviceAuth),
+  express.raw({ type: "application/json", limit: "4kb" }),
+  asyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    try {
+      const binding = req.deviceBinding;
+      const behavioralEvents = requireBehavioralEventsRepository();
+      const parsed = parseSourceResolveRequest(req.body);
+      const collection = await repositories().providers.list(binding.profileId);
+      const resolved = await behavioralEvents.resolveSourceSelection({
+        profileId: binding.profileId,
+        deviceId: binding.deviceId,
+        profileRevision: binding.profileRevision,
+        deviceGeneration: binding.deviceGeneration,
+        providerRevision: String(collection.revision),
+        playbackGeneration: binding.playbackGeneration,
+        queryId: parsed.queryId,
+        candidateId: parsed.candidateId,
+        attemptId: parsed.attemptId,
+      });
+      const prepared = preparedJsonResponse(
+        200,
+        {
+          ok: true,
+          queryId: resolved.queryId,
+          candidateId: resolved.candidateId,
+          attemptId: resolved.attemptId,
+          providerId: resolved.providerId,
+          contentKey: resolved.contentKey,
+          expiresAt: resolved.expiresAt,
+          transport: resolved.transport,
+          fingerprints: resolved.fingerprints,
+        },
+        {
+          "cache-control": "private, no-store",
+          pragma: "no-cache",
+          "x-content-type-options": "nosniff",
+        }
+      );
+      await commitDeviceResponse(binding, res, prepared);
+      return;
+    } catch (error) {
+      return sendApplianceContractError(res, error);
+    }
+  })
+);
+
+app.post(
+  "/v1/home/feedback",
+  setHistoryResponseHeaders,
+  asyncHandler(requireDeviceAuth),
+  express.raw({ type: "application/json", limit: "4kb" }),
+  asyncHandler(async (req, res) => {
+    res.setHeader("Pragma", "no-cache");
+    try {
+      const binding = req.deviceBinding;
+      const behavioralEvents = requireBehavioralEventsRepository();
+      const parsed = parseHomeFeedbackRequest(req.body);
+      const stored = await behavioralEvents.recordFeedback({
+        profileId: binding.profileId,
+        deviceId: binding.deviceId,
+        deviceGeneration: binding.deviceGeneration,
+        historyGeneration: binding.historyGeneration,
+        eventId: parsed.eventId,
+        itemId: parsed.itemId,
+        feedback: parsed.feedback,
+        canonicalIdentity: parsed.canonicalIdentity,
+        snapshotId: parsed.snapshotId,
+        rowId: parsed.rowId,
+        position: parsed.position,
+        requestDigest: parsed.requestDigest,
+      });
+      const prepared = preparedJsonResponse(
+        200,
+        {
+          ok: true,
+          status: stored.status,
+          eventId: stored.event.eventId,
+          feedback: stored.event.feedback,
+        },
+        {
+          "cache-control": "no-store",
+          pragma: "no-cache",
+        }
+      );
+      await commitDeviceResponse(binding, res, prepared);
+      return;
+    } catch (error) {
+      return sendApplianceContractError(res, error);
+    }
+  })
+);
+
+app.post(
+  "/v1/home/impressions",
+  setHistoryResponseHeaders,
+  asyncHandler(requireDeviceAuth),
+  express.raw({ type: "application/json", limit: "32kb" }),
+  asyncHandler(async (req, res) => {
+    res.setHeader("Pragma", "no-cache");
+    try {
+      const binding = req.deviceBinding;
+      const behavioralEvents = requireBehavioralEventsRepository();
+      const parsed = parseHomeImpressionsRequest(req.body);
+      const stored = await behavioralEvents.recordImpressions({
+        profileId: binding.profileId,
+        deviceId: binding.deviceId,
+        deviceGeneration: binding.deviceGeneration,
+        historyGeneration: binding.historyGeneration,
+        impressions: parsed.impressions,
+      });
+      const prepared = preparedJsonResponse(
+        200,
+        {
+          ok: true,
+          recorded: stored.recorded,
+          duplicates: stored.duplicates,
+        },
+        {
+          "cache-control": "no-store",
+          pragma: "no-cache",
+        }
+      );
+      await commitDeviceResponse(binding, res, prepared);
+      return;
+    } catch (error) {
+      return sendApplianceContractError(res, error);
     }
   })
 );
@@ -3089,6 +3608,12 @@ async function runDurableStorageCleanup() {
     () => storageRepositories.subtitleDeliveries.prune(),
     "[storage:subtitle-deliveries] prune failed"
   );
+  if (storageRepositories.behavioralEvents && typeof storageRepositories.behavioralEvents.prune === "function") {
+    await runDurableCleanupStep(
+      () => storageRepositories.behavioralEvents.prune(),
+      "[storage:behavioral-events] prune failed"
+    );
+  }
   if (subtitleDeletionWorker) {
     await runDurableCleanupStep(
       () => subtitleDeletionWorker.runUntilIdle({ maxJobs: 8 }),

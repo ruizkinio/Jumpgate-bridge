@@ -325,6 +325,7 @@ sqliteTest("SQLite factory configures pragmas and applies immutable checksum mig
       "0008_claim_bound_history",
       "0009_dispatch_history_generation",
       "0010_history_http_receipts",
+      "0011_appliance_behavioral_foundation",
     ]
   );
   for (const migration of migrations) {
@@ -1219,6 +1220,7 @@ sqliteTest("SQLite CAS observes writes from another handle and persists after re
     "0008_claim_bound_history",
     "0009_dispatch_history_generation",
     "0010_history_http_receipts",
+    "0011_appliance_behavioral_foundation",
   ]);
   now.value = 3000;
   await repositories.profiles.update(created.profile.id, { displayName: "Winner" }, 1);

@@ -32,7 +32,8 @@ function copySqliteMigrationPrefix(directory) {
     if (
       filename.startsWith("0008_") ||
       filename.startsWith("0009_") ||
-      filename.startsWith("0010_")
+      filename.startsWith("0010_") ||
+      filename.startsWith("0011_")
     ) {
       continue;
     }
