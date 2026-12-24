@@ -18,6 +18,8 @@ const {
   parseSourceResolveRequest,
 } = require("../lib/appliance-contracts");
 const {
+  buildCandidateSummary,
+  extractSafeTransportPayload,
   inspectAdvertisedQuality,
   rankSourcesForDevice,
 } = require("../lib/am6b-source-ranker");
@@ -449,6 +451,53 @@ test("am6b-source-ranker quarantines AV1, never infers FEL, prefers lossless ove
   assert.equal(felTagQuality.dolbyVision.profile, "p7");
   assert.equal(felTagQuality.dolbyVision.enhancementLayer, "unknown");
   assert.equal(felTagQuality.dolbyVision.felVerified, false);
+
+  // DD+ without trailing word boundary (e.g. "DD+ Atmos" or "DD+.5.1") classifies as eac3
+  const ddPlusSpace = inspectAdvertisedQuality({ title: "2160p HEVC DD+ Atmos" });
+  assert.equal(ddPlusSpace.audioCodec, "eac3");
+  assert.equal(ddPlusSpace.audioAtmos, true);
+  const ddPlusDot = inspectAdvertisedQuality({ title: "Movie.2024.2160p.HEVC.DD+.5.1.mkv" });
+  assert.equal(ddPlusDot.audioCodec, "eac3");
+  assert.equal(ddPlusDot.audioChannels, "5.1");
+
+  // Untagged stream label fallback NEVER reflects raw provider text / URLs / tokens
+  const untaggedWithSecret = rankSourcesForDevice([
+    {
+      candidateId: "sc_untagged",
+      providerId: "prov_secret",
+      stream: {
+        name: "https://secret-provider.example/watch?token=abc123",
+        title: "Bearer private_token_99999999",
+        url: "https://media.example/untagged.mkv",
+      },
+    },
+  ]);
+  const untaggedSummary = buildCandidateSummary(untaggedWithSecret.ranked[0]);
+  assert.equal(untaggedSummary.displayLabel, "Stream");
+  assert.equal(JSON.stringify(untaggedSummary).includes("secret-provider.example"), false);
+  assert.equal(JSON.stringify(untaggedSummary).includes("private_token"), false);
+
+  // Archive and Usenet/NZB transport fields are preserved for private resolve
+  const archiveStream = {
+    rarUrls: [["https://archive.example/part1.rar", 1024]],
+    fileIdx: 0,
+    fileMustInclude: [".mkv"],
+  };
+  const archiveTransport = extractSafeTransportPayload(
+    archiveStream,
+    fingerprintStream(archiveStream)
+  );
+  assert.deepEqual(archiveTransport.transport.rarUrls, archiveStream.rarUrls);
+  assert.equal(archiveTransport.transport.fileIdx, 0);
+
+  const nzbStream = {
+    nzbUrl: "https://usenet.example/file.nzb?apikey=secret",
+    servers: ["nntps://user:pass@news.example:563/4"],
+    fileIdx: 1,
+  };
+  const nzbTransport = extractSafeTransportPayload(nzbStream, fingerprintStream(nzbStream));
+  assert.equal(nzbTransport.transport.nzbUrl, nzbStream.nzbUrl);
+  assert.deepEqual(nzbTransport.transport.servers, nzbStream.servers);
 });
 
 // ============================================================================
