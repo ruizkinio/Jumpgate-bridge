@@ -1362,6 +1362,7 @@ test("runtime composes persistent SQLite with process-local TTL repositories", a
     "0008_claim_bound_history",
     "0009_dispatch_history_generation",
     "0010_history_http_receipts",
+    "0011_appliance_behavioral_foundation",
   ]);
   assert.equal(fs.existsSync(sqlitePath), true);
 
